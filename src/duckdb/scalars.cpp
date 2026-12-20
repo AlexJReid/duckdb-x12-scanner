@@ -46,8 +46,8 @@ std::pair<std::size_t, std::size_t> count_delimiters(std::string_view text, char
         unsigned char c_sep = 0;
         for (std::size_t j = 0; j < chunk; ++j) {
             const unsigned char b = p[i + j];
-            c_term += static_cast<unsigned char>(b == u_term);
-            c_sep += static_cast<unsigned char>(b == u_sep);
+            c_term = static_cast<unsigned char>(c_term + static_cast<unsigned int>(b == u_term));
+            c_sep = static_cast<unsigned char>(c_sep + static_cast<unsigned int>(b == u_sep));
         }
         total_term += c_term;
         total_sep += c_sep;

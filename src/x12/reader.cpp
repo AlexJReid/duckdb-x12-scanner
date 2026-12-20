@@ -670,7 +670,8 @@ bool Reader::try_read_and_split_fast()
                     return false;
                 }
                 const std::uint64_t m_hi =
-                    nibble_mask(vcgeq_u8(chunk, vdupq_n_u8(0x80u))) & before_mask;
+                    nibble_mask(vcgeq_u8(chunk, vdupq_n_u8(static_cast<std::uint8_t>(0x80u)))) &
+                    before_mask;
                 has_non_ascii = (m_hi != 0) || ((vmaxvq_u8(v_or) & 0x80u) != 0);
                 std::uint64_t seps = m_sep & before_mask;
                 while (seps != 0) {
