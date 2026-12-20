@@ -412,21 +412,21 @@ inputs zero-copy in `x12_parse`.
 
 Synthetic 855 files, DuckDB 2.0.1. Times are the fastest of three runs and exclude fixture generation.
 
-Apple M4 (10 cores, 16 GB), v0.0.17 `osx_arm64` release binary. Three 64 MB files, 2,927,454 segments each.
+Apple M4 (10 cores, 16 GB), AppleClang 17.0.0 release build. Four 128 MB files (`scripts/bench.sh 128 4`), 5,849,824 segments each.
 
 | query | seconds | MB/s | M segments/s |
 |---|---:|---:|---:|
-| `count(*)`, one file | 0.077 | 831 | 38.0 |
-| tag + elements, one file | 0.133 | 480 | 22.0 |
-| wide, one file | 0.212 | 302 | 13.8 |
-| PO1 line items, one file | 0.137 | 469 | 21.4 |
-| `count(*)`, 3 files in parallel | 0.088 | 2189 | 100.1 |
-| `x12_parse` over `read_blob`, one file | 0.266 | 241 | 11.0 |
+| `count(*)`, one file | 0.090 | 1424 | 65.1 |
+| tag + elements, one file | 0.207 | 618 | 28.2 |
+| wide, one file | 0.313 | 408 | 18.7 |
+| PO1 line items, one file | 0.208 | 617 | 28.2 |
+| `count(*)`, 4 files in parallel | 0.103 | 4993 | 228.2 |
+| `x12_parse` over `read_blob`, one file | 0.180 | 713 | 32.6 |
 
 `scripts/bench.sh 16 128` (128 × 16 MB, 2.05 GB, 94.0M segments): `count(*)` took
-0.412 s, 4,975 MB/s, about 5.9× the single-file rate.
+0.258 s, 7,951 MB/s (365.0M segments/s), about 5.6× the single-file rate.
 
-Apple M2 (8 cores, 16 GB), AppleClang 17.0.0 release build. Same files.
+Apple M2 (8 cores, 16 GB), AppleClang 17.0.0 release build. Three 64 MB files (`scripts/bench.sh 64 3`), 2,927,454 segments each.
 
 | query | seconds | MB/s | M segments/s |
 |---|---:|---:|---:|
