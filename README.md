@@ -2,7 +2,7 @@
 
 **Use DuckDB over X12 files.**
 
-This extension lets you query X12 EDI straight from DuckDB. You get one row per segment, including envelopes. Query the elements directly with SQL or map them to typed columns and export the results to Parquet. On an Apple M4, a `count(*)` across 128 synthetic 855 files reads just over 2 GB in 0.26 seconds. See the [benchmarks](#benchmarks) for the full setup.
+This extension lets you query X12 EDI straight from DuckDB. You get one row per segment, including envelopes. Query the elements directly with SQL or map them to typed columns and export the results to Parquet. On an Apple M4, a `count(*)` across 128 synthetic 855 files reads just over 2 GB in 0.26 seconds (~8 GB/s). See the [benchmarks](#benchmarks) for the full setup.
 
 [X12](https://x12.org/) is a venerable EDI incumbent, dating back to the early 1980s (like the author of this repo), that still quietly moves a lot of money (unlike the author). It covers retail and supply chain paperwork (purchase orders, invoices, acknowledgements, ship notices: 850, 810, 855, 856), freight and logistics (load tenders, freight bills, shipment status: 204, 210, 214), healthcare (claims, remittances, eligibility: 837, 835, 270/271), and corporate banking/payments (820, 823). It looks like this:
 
@@ -410,7 +410,7 @@ on x86-64, NEON on ARM64, with a scalar fallback elsewhere), emits constant
 vectors for unchanged envelope columns in `read_x12`, and parses in-memory
 inputs zero-copy in `x12_parse`.
 
-Synthetic 855 files, DuckDB 2.0.1. Times are the fastest of three runs and exclude fixture generation.
+Synthetic 855 files, DuckDB 2.0.1. Times are the fastest of three runs from warm OS page cache and exclude fixture generation.
 
 Apple M4 (10 cores, 16 GB), AppleClang 17.0.0 release build. Four 128 MB files (`scripts/bench.sh 128 4`), 5,849,824 segments each.
 
