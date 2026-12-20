@@ -405,6 +405,11 @@ ctest --preset asan --timeout 60 -R '^core$'
 
 ## Benchmarks
 
+The scanner uses a single-pass 16-byte SIMD delimiter and validation loop (SSE2
+on x86-64, NEON on ARM64, with a scalar fallback elsewhere), emits constant
+vectors for unchanged envelope columns in `read_x12`, and parses in-memory
+inputs zero-copy in `x12_parse`.
+
 Synthetic 855 files, DuckDB 2.0.1. Times are the fastest of three runs and exclude fixture generation.
 
 Apple M4 (10 cores, 16 GB), v0.0.17 `osx_arm64` release binary. Three 64 MB files, 2,927,454 segments each.

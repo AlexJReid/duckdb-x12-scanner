@@ -4,8 +4,8 @@ DuckDB extension for X12 EDI
 
 ## Layout
 
-- `src/x12/` contains the reader. It pulls one segment per `Reader::next()` from any `ByteSource` and is independent of DuckDB.
-- `src/duckdb/` contains the C++ extension entry point and SQL bindings. `read_x12` streams through DuckDB's filesystem with one file per thread and projection pushdown. `x12_parse` returns `LIST<STRUCT>`, and `x12_pair` looks up qualifier/value pairs.
+- `src/x12/` contains the reader. It pulls one segment per `Reader::next()` from any `ByteSource` (or zero-copy `std::string_view`), using a single-pass 16-byte SIMD scanner (SSE2 on x86-64, NEON on ARM64, scalar fallback elsewhere), and is independent of DuckDB.
+- `src/duckdb/` contains the C++ extension entry point and SQL bindings. `read_x12` streams through DuckDB's filesystem with one file per thread, projection pushdown, and `ConstantVector` emission for unchanged envelope columns. `x12_parse` pre-reserves output vectors and returns `LIST<STRUCT>`, and `x12_pair` looks up qualifier/value pairs.
 - `test/core_tests.cpp`: reader tests (envelope validation, strict/tolerant modes, chunk boundaries, Windows-1252 fallback, limits).
 - `test/sql/` contains the SQLLogicTests that run through DuckDB's extension test runner.
 - `bench/`, `scripts/bench.sh`: synthetic benchmark.
