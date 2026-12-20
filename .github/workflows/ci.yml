@@ -12,7 +12,7 @@ on:
       bench:
         description: Run scripts/bench.sh on each release build
         type: boolean
-        default: false
+        default: true
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -41,7 +41,7 @@ jobs:
         "osx_arm64":"macos-15","windows_amd64":"windows-2025"}
 
   benchmarks:
-    if: inputs.bench
+    if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || inputs.bench
     needs: distribution
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
@@ -50,11 +50,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { name: linux-amd64, os: ubuntu-24.04, platform: linux_amd64 }
-          - { name: linux-arm64, os: ubuntu-24.04-arm, platform: linux_arm64 }
-          - { name: osx-arm64, os: macos-15, platform: osx_arm64 }
-          - { name: windows-amd64, os: windows-2025, platform: windows_amd64, duckdb: windows-amd64 }
+        # Pushes and PRs only produce the Linux x86-64 artifact.
+        include: >-
+          ${{ fromJSON(inputs.bench && '[
+            {"name":"linux-amd64","os":"ubuntu-24.04","platform":"linux_amd64"},
+            {"name":"linux-arm64","os":"ubuntu-24.04-arm","platform":"linux_arm64"},
+            {"name":"osx-arm64","os":"macos-15","platform":"osx_arm64"},
+            {"name":"windows-amd64","os":"windows-2025","platform":"windows_amd64","duckdb":"windows-amd64"}
+          ]' || '[{"name":"linux-amd64","os":"ubuntu-24.04","platform":"linux_amd64"}]') }}
     defaults:
       run:
         shell: bash

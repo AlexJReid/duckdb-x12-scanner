@@ -395,6 +395,120 @@ void test_error_message_has_no_data()
     }
 }
 
+Result read_view(std::string_view text, x12::Options options = {})
+{
+    Result result;
+    x12::Reader reader(text, options);
+    try {
+        while (const x12::Segment *s = reader.next()) {
+            Row row{std::string(s->tag), {}, s->segment_index, s->byte_offset, {},
+                    reader.envelope()};
+            for (auto e : s->elements) {
+                row.elements.emplace_back(e);
+            }
+            for (auto w : s->warnings) {
+                row.warnings.emplace_back(w);
+            }
+            result.rows.push_back(std::move(row));
+        }
+    } catch (const x12::Error &e) {
+        result.error = e.issue();
+    }
+    return result;
+}
+
+void check_same_result(const Result &a, const Result &b)
+{
+    CHECK(a.error.has_value() == b.error.has_value());
+    if (a.error && b.error) {
+        CHECK(a.error->code == b.error->code);
+        CHECK(a.error->segment_index == b.error->segment_index);
+        CHECK(a.error->byte_offset == b.error->byte_offset);
+    }
+    CHECK(a.rows.size() == b.rows.size());
+    for (std::size_t i = 0; i < std::min(a.rows.size(), b.rows.size()); ++i) {
+        CHECK(a.rows[i].tag == b.rows[i].tag);
+        CHECK(a.rows[i].elements == b.rows[i].elements);
+        CHECK(a.rows[i].segment_index == b.rows[i].segment_index);
+        CHECK(a.rows[i].byte_offset == b.rows[i].byte_offset);
+        CHECK(a.rows[i].warnings == b.rows[i].warnings);
+        CHECK(a.rows[i].envelope.interchange_index == b.rows[i].envelope.interchange_index);
+        CHECK(a.rows[i].envelope.group_index == b.rows[i].envelope.group_index);
+        CHECK(a.rows[i].envelope.transaction_index == b.rows[i].envelope.transaction_index);
+        CHECK(a.rows[i].envelope.st02 == b.rows[i].envelope.st02);
+    }
+}
+
+void test_zero_copy_reader()
+{
+    for (const char *name : {"order_ack_855.edi", "claims_837_multi.edi", "catalog_832_cp1252.edi",
+                             "invalid_855_se_count.edi", "warn_855_ge_control.edi"}) {
+        const std::string text = slurp(fixtures / name);
+        check_same_result(read_text(text), read_view(text));
+        check_same_result(read_text(text, {.tolerant = true}), read_view(text, {.tolerant = true}));
+    }
+    check_same_result(read_text(""), read_view(""));
+    const std::string with_bom = "\xef\xbb\xbf" + slurp(fixtures / "order_ack_855.edi") + "\r\n";
+    check_same_result(read_text(with_bom), read_view(with_bom));
+}
+
+void test_simd_boundaries()
+{
+    const std::string header =
+        "ISA*00*          *00*          *ZZ*APEX_SUPPLY    *ZZ*NORTHSTAR_RET  "
+        "*260315*1425*U*00401*000004201*0*P*:~\n"
+        "GS*PR*APEX_SUPPLY*NORTHSTAR_RET*20260315*1425*14*X*004010~\n"
+        "ST*855*0001~\n";
+
+    // Varying payload lengths across 16-byte SIMD boundaries, with and without trailing CR before ~.
+    for (std::size_t pad = 0; pad <= 36; ++pad) {
+        const std::string payload(pad, 'A');
+        const std::string doc =
+            header + "N9*ZZ*" + payload + "*END~\n" + "N9*ZZ*" + payload + "\r~\n" +
+            "SE*4*0001~\nGE*1*14~\nIEA*1*000004201~\n";
+        const Result r = read_view(doc);
+        CHECK(!r.error);
+        CHECK(r.rows.size() == 8);
+        CHECK(r.rows[3].tag == "N9");
+        CHECK(r.rows[3].elements.size() == 3);
+        CHECK(r.rows[3].elements[1] == payload);
+        CHECK(r.rows[3].elements[2] == "END");
+        CHECK(r.rows[4].elements.size() == 2);
+        CHECK(r.rows[4].elements[1] == payload);
+        // Must match 1-byte TrickleSource (slow path) identically.
+        TrickleSource trickle(doc, 1);
+        check_same_result(r, read_all(trickle));
+    }
+
+    // High-bit Windows-1252 byte in the next segment within the same 16-byte vector must not
+    // bleed warnings into the preceding pure-ASCII segment.
+    for (std::size_t pad = 0; pad <= 20; ++pad) {
+        const std::string doc =
+            header + "A*" + std::string(pad, 'x') + "~B*caf\xe9~SE*4*0001~GE*1*14~IEA*1*000004201~";
+        const Result r = read_view(doc);
+        CHECK(!r.error);
+        CHECK(r.rows.size() == 8);
+        CHECK(r.rows[3].warnings.empty());
+        CHECK(r.rows[4].warnings.size() == 1);
+        CHECK(r.rows[4].warnings[0] == "X12.TEXT.WINDOWS_1252");
+        CHECK(r.rows[4].elements[0] == "caf\xc3\xa9");
+    }
+
+    // NUL byte at every offset 0..31 raises NUL_BYTE at the exact segment containing it,
+    // without leaking into the preceding segment in the same 16-byte chunk.
+    for (std::size_t pad = 0; pad <= 31; ++pad) {
+        std::string seg = "N9*" + std::string(pad, 'x');
+        seg.push_back('\0');
+        seg += "y~";
+        const std::string doc = header + "A*1~" + seg + "SE*4*0001~GE*1*14~IEA*1*000004201~";
+        const Result r = read_view(doc);
+        CHECK(r.error && r.error->code == "X12.ENVELOPE.NUL_BYTE");
+        CHECK(r.error->segment_index == 5);
+        CHECK(r.rows.size() == 4);
+        CHECK(r.rows[3].tag == "A");
+    }
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -416,6 +530,8 @@ int main(int argc, char **argv)
         {"empty_input", test_empty_input},
         {"limit", test_limit},
         {"error_message_has_no_data", test_error_message_has_no_data},
+        {"zero_copy_reader", test_zero_copy_reader},
+        {"simd_boundaries", test_simd_boundaries},
     };
     for (const auto &[name, test] : tests) {
         const int before = failures;

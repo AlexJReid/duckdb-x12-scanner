@@ -39,6 +39,15 @@ inline duckdb::data_ptr_t flat_data_raw(duckdb::Vector &vec)
 #endif
 }
 
+inline duckdb::ValidityMask &flat_validity(duckdb::Vector &vec)
+{
+#if DUCKDB_X12_V2
+    return duckdb::FlatVector::ValidityMutable(vec);
+#else
+    return duckdb::FlatVector::Validity(vec);
+#endif
+}
+
 inline duckdb::Vector &list_child(duckdb::Vector &vec)
 {
 #if DUCKDB_X12_V2

@@ -218,3 +218,63 @@ FROM duckdb_functions()
 WHERE function_name IN ('read_x12', 'x12_parse', 'x12_pair') AND description IS NOT NULL;
 ----
 true
+
+# Exact row-by-row parity between read_x12 and x12_parse across all 20 columns
+# (exercises ConstantVector, mid-chunk envelope changes, and 4010/5010 NULL/non-NULL separators).
+query I
+WITH a AS (
+    SELECT interchange_index, sender_id, receiver_id, interchange_control,
+           group_index, functional_id, application_sender, application_receiver,
+           group_control, version, transaction_index, transaction_type,
+           transaction_control, segment_index, byte_offset, tag, elements,
+           component_separator, repetition_separator, warnings
+    FROM read_x12('test/fixtures/claims_837_multi.edi')
+),
+b AS (
+    SELECT s.*
+    FROM read_blob('test/fixtures/claims_837_multi.edi') f, unnest(x12_parse(f.content)) AS u(s)
+)
+SELECT (SELECT count(*) FROM (SELECT * FROM a EXCEPT ALL SELECT * FROM b))
+     + (SELECT count(*) FROM (SELECT * FROM b EXCEPT ALL SELECT * FROM a));
+----
+0
+
+query I
+WITH a AS (
+    SELECT interchange_index, sender_id, receiver_id, interchange_control,
+           group_index, functional_id, application_sender, application_receiver,
+           group_control, version, transaction_index, transaction_type,
+           transaction_control, segment_index, byte_offset, tag, elements,
+           component_separator, repetition_separator, warnings
+    FROM read_x12('test/fixtures/order_ack_855.edi', empty_as_null = true)
+),
+b AS (
+    SELECT s.*
+    FROM read_blob('test/fixtures/order_ack_855.edi') f, unnest(x12_parse(f.content, false, true)) AS u(s)
+)
+SELECT (SELECT count(*) FROM (SELECT * FROM a EXCEPT ALL SELECT * FROM b))
+     + (SELECT count(*) FROM (SELECT * FROM b EXCEPT ALL SELECT * FROM a));
+----
+0
+
+# Large x12_parse input (> 1024 bytes) exercises delimiter pre-counting and pre-reservation.
+query II
+WITH big AS (
+    SELECT repeat(content || chr(10), 20) AS content
+    FROM read_text('test/fixtures/order_ack_855.edi')
+),
+rows AS (
+    SELECT s.* FROM big, unnest(x12_parse(big.content)) AS u(s)
+)
+SELECT count(*), max(interchange_index) FROM rows;
+----
+280	20
+
+# Malformed repeated terminators after a valid ISA must fail cleanly.
+statement error
+SELECT x12_parse(
+    'ISA*00*          *00*          *ZZ*APEX_SUPPLY    *ZZ*NORTHSTAR_RET  *260315*1425*U*00401*000004201*0*P*:~'
+    || repeat('~', 4096)
+);
+----
+X12.ENVELOPE.EMPTY_SEGMENT

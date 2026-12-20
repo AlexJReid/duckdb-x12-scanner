@@ -59,14 +59,183 @@ class FileSource final : public x12::ByteSource
 
 // Each worker owns a whole file at a time. Keep the source alive until its reader is done.
 struct LocalState final : LocalTableFunctionState {
-    explicit LocalState(const vector<column_t> &ids) : projected(ids), writers(ids.size()) {}
+    explicit LocalState(const vector<column_t> &ids) : projected(ids), writers(ids.size())
+    {
+        for (std::size_t i = 0; i < ids.size(); ++i) {
+            const idx_t col = ids[i];
+            if (col >= column_count) {
+                continue;
+            }
+            switch (col) {
+            case Column::filename:
+                file_cols.push_back(i);
+                break;
+            case Column::interchange_index:
+            case Column::sender_id:
+            case Column::receiver_id:
+            case Column::interchange_control:
+            case Column::component_separator:
+            case Column::repetition_separator:
+                isa_cols.push_back(i);
+                break;
+            case Column::group_index:
+            case Column::functional_id:
+            case Column::application_sender:
+            case Column::application_receiver:
+            case Column::group_control:
+            case Column::version:
+                gs_cols.push_back(i);
+                break;
+            case Column::transaction_index:
+            case Column::transaction_type:
+            case Column::transaction_control:
+                st_cols.push_back(i);
+                break;
+            default:
+                seg_cols.push_back(i);
+                break;
+            }
+        }
+    }
 
     vector<column_t> projected;
     std::vector<ColumnWriter> writers;
+    std::vector<std::size_t> file_cols;
+    std::vector<std::size_t> isa_cols;
+    std::vector<std::size_t> gs_cols;
+    std::vector<std::size_t> st_cols;
+    std::vector<std::size_t> seg_cols;
     const std::string *path = nullptr;
     std::optional<FileSource> source;
     std::optional<x12::Reader> reader;
 };
+
+constexpr std::uint64_t kNoKey = std::numeric_limits<std::uint64_t>::max();
+
+void load_scoped_value(ColumnWriter &col, const x12::Envelope &env, const x12::Delimiters &delims)
+{
+    auto set_str = [&](std::string_view text) {
+        col.cached_null = text.empty() || !x12::is_utf8(text);
+        if (!col.cached_null) {
+            col.cached_str = store_text(*col.vector, text);
+        }
+    };
+    auto set_char = [&](char c) {
+        if (c == '\0') {
+            col.cached_null = true;
+        } else {
+            set_str(std::string_view(&c, 1));
+        }
+    };
+    switch (col.column) {
+    case Column::interchange_index:
+        col.cached_u64 = env.interchange_index;
+        break;
+    case Column::sender_id:
+        set_str(env.isa06);
+        break;
+    case Column::receiver_id:
+        set_str(env.isa08);
+        break;
+    case Column::interchange_control:
+        set_str(env.isa13);
+        break;
+    case Column::component_separator:
+        set_char(delims.component);
+        break;
+    case Column::repetition_separator:
+        set_char(delims.repetition);
+        break;
+    case Column::group_index:
+        col.cached_u64 = env.group_index;
+        break;
+    case Column::functional_id:
+        set_str(env.gs01);
+        break;
+    case Column::application_sender:
+        set_str(env.gs02);
+        break;
+    case Column::application_receiver:
+        set_str(env.gs03);
+        break;
+    case Column::group_control:
+        set_str(env.gs06);
+        break;
+    case Column::version:
+        set_str(env.gs08);
+        break;
+    case Column::transaction_index:
+        col.cached_u64 = env.transaction_index;
+        break;
+    case Column::transaction_type:
+        set_str(env.st01);
+        break;
+    case Column::transaction_control:
+        set_str(env.st02);
+        break;
+    default:
+        break;
+    }
+}
+
+bool is_index_column(idx_t col) noexcept
+{
+    return col == Column::interchange_index || col == Column::group_index ||
+           col == Column::transaction_index;
+}
+
+void flush_scope_run(std::vector<ColumnWriter> &writers, const std::vector<std::size_t> &indices,
+                     idx_t begin, idx_t end)
+{
+    if (begin >= end) {
+        return;
+    }
+    for (const std::size_t idx : indices) {
+        auto &col = writers[idx];
+        if (is_index_column(col.column)) {
+            fill_index_run(static_cast<std::uint64_t *>(col.data), col.validity, begin, end,
+                           col.cached_u64);
+        } else {
+            fill_string_run(static_cast<string_t *>(col.data), col.validity, begin, end,
+                            col.cached_str, col.cached_null);
+        }
+    }
+}
+
+void emit_scope_constant(std::vector<ColumnWriter> &writers,
+                         const std::vector<std::size_t> &indices)
+{
+    for (const std::size_t idx : indices) {
+        auto &col = writers[idx];
+        if (is_index_column(col.column)) {
+            if (col.cached_u64 == 0) {
+                col.validity->SetInvalid(0);
+            } else {
+                static_cast<std::uint64_t *>(col.data)[0] = col.cached_u64;
+            }
+        } else {
+            if (col.cached_null) {
+                col.validity->SetInvalid(0);
+            } else {
+                static_cast<string_t *>(col.data)[0] = col.cached_str;
+            }
+        }
+        col.vector->SetVectorType(VectorType::CONSTANT_VECTOR);
+    }
+}
+
+void finish_scope(std::vector<ColumnWriter> &writers, const std::vector<std::size_t> &indices,
+                  std::uint64_t key, idx_t start, idx_t row)
+{
+    if (indices.empty() || key == kNoKey || row == 0) {
+        return;
+    }
+    if (start == 0) {
+        emit_scope_constant(writers, indices);
+    } else {
+        flush_scope_run(writers, indices, start, row);
+    }
+}
 
 void append_glob_paths(FileSystem &fs, const std::string &pattern, std::vector<std::string> &out)
 {
@@ -141,8 +310,22 @@ void scan(ClientContext &context, TableFunctionInput &input, DataChunk &output)
     auto &global = input.global_state->Cast<GlobalState>();
     auto &local = input.local_state->Cast<LocalState>();
     for (std::size_t i = 0; i < local.projected.size(); ++i) {
-        local.writers[i].init(output.data[i], local.projected[i]);
+        if (local.projected[i] < column_count) {
+            local.writers[i].init(output.data[i], local.projected[i]);
+        }
     }
+
+    const bool has_isa = !local.isa_cols.empty();
+    const bool has_gs = !local.gs_cols.empty();
+    const bool has_st = !local.st_cols.empty();
+    const bool has_seg = !local.seg_cols.empty();
+
+    std::uint64_t isa_key = kNoKey;
+    idx_t isa_start = 0;
+    std::uint64_t gs_key = kNoKey;
+    idx_t gs_start = 0;
+    std::uint64_t st_key = kNoKey;
+    idx_t st_start = 0;
 
     idx_t row = 0;
     const auto capacity = output.GetCapacity();
@@ -174,16 +357,102 @@ void scan(ClientContext &context, TableFunctionInput &input, DataChunk &output)
             }
             continue;
         }
-        for (auto &writer : local.writers) {
-            if (writer.column >= column_count) {
-                continue;
+
+        if (has_isa) {
+            const auto &env = local.reader->envelope();
+            if (env.interchange_index != isa_key) [[unlikely]] {
+                if (isa_key != kNoKey) {
+                    flush_scope_run(local.writers, local.isa_cols, isa_start, row);
+                }
+                isa_key = env.interchange_index;
+                isa_start = row;
+                const auto &delims = local.reader->delimiters();
+                for (const std::size_t idx : local.isa_cols) {
+                    load_scoped_value(local.writers[idx], env, delims);
+                }
             }
-            write_field(writer, row, local.path, *local.reader, *segment, bind.empty_as_null);
+        }
+        if (has_gs) {
+            const auto &env = local.reader->envelope();
+            if (env.group_index != gs_key) [[unlikely]] {
+                if (gs_key != kNoKey) {
+                    flush_scope_run(local.writers, local.gs_cols, gs_start, row);
+                }
+                gs_key = env.group_index;
+                gs_start = row;
+                const auto &delims = local.reader->delimiters();
+                for (const std::size_t idx : local.gs_cols) {
+                    load_scoped_value(local.writers[idx], env, delims);
+                }
+            }
+        }
+        if (has_st) {
+            const auto &env = local.reader->envelope();
+            if (env.transaction_index != st_key) [[unlikely]] {
+                if (st_key != kNoKey) {
+                    flush_scope_run(local.writers, local.st_cols, st_start, row);
+                }
+                st_key = env.transaction_index;
+                st_start = row;
+                const auto &delims = local.reader->delimiters();
+                for (const std::size_t idx : local.st_cols) {
+                    load_scoped_value(local.writers[idx], env, delims);
+                }
+            }
+        }
+        if (has_seg) {
+            for (const std::size_t idx : local.seg_cols) {
+                auto &w = local.writers[idx];
+                switch (w.column) {
+                case Column::segment_index:
+                    static_cast<std::uint64_t *>(w.data)[row] = segment->segment_index;
+                    break;
+                case Column::byte_offset:
+                    static_cast<std::uint64_t *>(w.data)[row] = segment->byte_offset;
+                    break;
+                case Column::tag:
+                    static_cast<string_t *>(w.data)[row] = store_text(*w.vector, segment->tag);
+                    break;
+                case Column::elements:
+                    w.append(row, segment->elements, bind.empty_as_null);
+                    break;
+                case Column::warnings:
+                    if (segment->warnings.empty()) [[likely]] {
+                        w.list_entries()[row] = {w.list_size(), 0};
+                    } else {
+                        w.append(row, segment->warnings, false);
+                    }
+                    break;
+                default:
+                    break;
+                }
+            }
         }
         ++row;
     }
-    for (auto &writer : local.writers) {
-        writer.finish();
+
+    if (row > 0) {
+        if (!local.file_cols.empty()) {
+            const std::string_view path_sv =
+                local.path ? std::string_view(*local.path) : std::string_view{};
+            const bool valid_path = !path_sv.empty() && x12::is_utf8(path_sv);
+            for (const std::size_t idx : local.file_cols) {
+                auto &w = local.writers[idx];
+                if (!valid_path) {
+                    w.validity->SetInvalid(0);
+                } else {
+                    static_cast<string_t *>(w.data)[0] = store_text(*w.vector, path_sv);
+                }
+                w.vector->SetVectorType(VectorType::CONSTANT_VECTOR);
+            }
+        }
+        finish_scope(local.writers, local.isa_cols, isa_key, isa_start, row);
+        finish_scope(local.writers, local.gs_cols, gs_key, gs_start, row);
+        finish_scope(local.writers, local.st_cols, st_key, st_start, row);
+    }
+
+    for (const std::size_t idx : local.seg_cols) {
+        local.writers[idx].finish();
     }
     output.SetChildCardinality(row);
 }

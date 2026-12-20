@@ -99,6 +99,7 @@ struct Options {
 class Reader {
 public:
     explicit Reader(ByteSource &source, Options options = {});
+    explicit Reader(std::string_view text, Options options = {});
     Reader(const Reader &) = delete;
     Reader &operator=(const Reader &) = delete;
     Reader(Reader &&) = delete;
@@ -116,11 +117,14 @@ private:
     enum class Scope { root, interchange, group, transaction };
     enum class TrailerStatus { ok, mismatch, invalid };
     enum class ReadStatus { eof, complete, unterminated };
+    enum class ControlTag : std::uint8_t { none, isa, gs, st, se, ge, iea, ta1, bin };
 
-    // Buffered forward-only byte cursor over ByteSource with lookahead and offset tracking.
+    // Buffered forward-only byte cursor over ByteSource (or directly over contiguous memory)
+    // with lookahead and offset tracking.
     class StreamCursor {
     public:
         explicit StreamCursor(ByteSource &source);
+        explicit StreamCursor(std::string_view text) noexcept;
 
         [[nodiscard]] std::uint64_t offset() const noexcept { return offset_; }
         bool ensure(std::size_t count);
@@ -134,8 +138,9 @@ private:
                               std::size_t max_bytes, bool &exceeded);
 
     private:
-        ByteSource &source_;
+        ByteSource *source_ = nullptr;
         std::vector<char> buf_;
+        const char *data_ = nullptr;
         std::size_t head_ = 0;
         std::size_t tail_ = 0;
         std::uint64_t offset_ = 0;
@@ -144,12 +149,14 @@ private:
     void clear_closed_envelope() noexcept;
     bool open_interchange();
     bool read_next_segment();
+    bool try_read_and_split_fast();
     void split_and_decode(std::string_view raw);
-    void validate_and_route();
+    void normalize_non_ascii(std::size_t raw_size);
+    void validate_and_route(ControlTag kind);
 
     void handle_gs();
     void handle_st();
-    void handle_transaction_segment();
+    void handle_transaction_segment(ControlTag kind);
     void handle_ta1();
     void handle_ge();
     void handle_iea();

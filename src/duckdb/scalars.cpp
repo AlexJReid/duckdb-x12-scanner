@@ -7,13 +7,17 @@
 #include "duckdb/parser/parsed_data/create_scalar_function_info.hpp"
 
 #include <algorithm>
-#include <optional>
+#include <cstdint>
+#include <limits>
+#include <utility>
 
 namespace duckdb_x12
 {
 using namespace duckdb;
 namespace
 {
+
+constexpr std::uint64_t kNoKey = std::numeric_limits<std::uint64_t>::max();
 
 // A parsed document has the same fields as read_x12 except filename.
 LogicalType segment_list_type()
@@ -23,6 +27,33 @@ LogicalType segment_list_type()
         fields.emplace_back(columns[i].name, column_type(columns[i]));
     }
     return LogicalType::LIST(LogicalType::STRUCT(std::move(fields)));
+}
+
+// Counts `term` and `sep` in 255-byte blocks with uint8 accumulators so compilers auto-vectorize.
+std::pair<std::size_t, std::size_t> count_delimiters(std::string_view text, char term,
+                                                     char sep) noexcept
+{
+    const auto *p = reinterpret_cast<const unsigned char *>(text.data());
+    const std::size_t n = text.size();
+    const auto u_term = static_cast<unsigned char>(term);
+    const auto u_sep = static_cast<unsigned char>(sep);
+    std::size_t total_term = 0;
+    std::size_t total_sep = 0;
+    std::size_t i = 0;
+    while (i < n) {
+        const std::size_t chunk = std::min<std::size_t>(255, n - i);
+        unsigned char c_term = 0;
+        unsigned char c_sep = 0;
+        for (std::size_t j = 0; j < chunk; ++j) {
+            const unsigned char b = p[i + j];
+            c_term += static_cast<unsigned char>(b == u_term);
+            c_sep += static_cast<unsigned char>(b == u_sep);
+        }
+        total_term += c_term;
+        total_sep += c_sep;
+        i += chunk;
+    }
+    return {total_term, total_sep};
 }
 
 class SegmentListWriter
@@ -35,34 +66,205 @@ class SegmentListWriter
         refresh();
     }
 
-    // Envelope indexes restart at one for each document.
-    void reset_document() noexcept
-    {
-        for (auto &field : fields) {
-            field.reset_cache();
-        }
-    }
-
-    list_entry_t append_document(x12::Reader &reader, bool empty_as_null)
+    list_entry_t append_document(std::string_view text, x12::Reader &reader, bool empty_as_null)
     {
         const idx_t start = size;
-        while (const auto *segment = reader.next()) {
-            if (size == capacity) {
-                finish();
-                ListVector::Reserve(list_vector, std::max<idx_t>(64, capacity * 2));
-                capacity = ListVector::GetListCapacity(list_vector);
-                refresh();
+        const x12::Segment *segment = reader.next();
+        if (!segment) {
+            return {start, 0};
+        }
+
+        // Pre-reserve once we have validated ISA and know the document's delimiters.
+        if (text.size() >= 1024) {
+            const std::size_t tail_off =
+                std::min<std::size_t>(text.size(), static_cast<std::size_t>(segment->byte_offset) + 106);
+            const auto [term_count, sep_count] = count_delimiters(
+                text.substr(tail_off), reader.delimiters().segment, reader.delimiters().element);
+            const idx_t est_segs =
+                1 + std::min<idx_t>(static_cast<idx_t>(term_count) + 1,
+                                    static_cast<idx_t>(text.size() / 8) + 64);
+            const idx_t est_elems =
+                static_cast<idx_t>(segment->elements.size()) +
+                std::min<idx_t>(static_cast<idx_t>(sep_count) + 16,
+                                static_cast<idx_t>(text.size() / 2) + 64);
+            if (size + est_segs > capacity) {
+                reserve_rows(std::max<idx_t>(std::max<idx_t>(64, capacity * 2), size + est_segs));
             }
-            for (auto &field : fields) {
-                write_field(field, size, nullptr, reader, *segment, empty_as_null);
+            auto &elems = field(Column::elements);
+            const idx_t want_elems = elems.list_size() + est_elems;
+            elems.reserve_list(want_elems);
+        }
+
+        reset_scopes(size);
+        while (segment) {
+            if (size == capacity) {
+                flush_all(size);
+                reserve_rows(std::max<idx_t>(64, capacity * 2));
+                reset_scopes(size);
+            }
+
+            const x12::Envelope &env = reader.envelope();
+            if (env.interchange_index != isa_key) [[unlikely]] {
+                flush_isa(size);
+                load_isa(env, reader.delimiters(), size);
+            }
+            if (env.group_index != gs_key) [[unlikely]] {
+                flush_gs(size);
+                load_gs(env, size);
+            }
+            if (env.transaction_index != st_key) [[unlikely]] {
+                flush_st(size);
+                load_st(env, size);
+            }
+
+            seg_idx_data[size] = segment->segment_index;
+            byte_off_data[size] = segment->byte_offset;
+            tag_data[size] = store_text(*tag_vec, segment->tag);
+            field(Column::elements).append(size, segment->elements, empty_as_null);
+            if (segment->warnings.empty()) [[likely]] {
+                auto &warn = field(Column::warnings);
+                warn.list_entries()[size] = {warn.list_size(), 0};
+            } else {
+                field(Column::warnings).append(size, segment->warnings, false);
             }
             ++size;
+            segment = reader.next();
         }
+        flush_all(size);
         finish();
         return {start, size - start};
     }
 
   private:
+    ColumnWriter &field(Column col) noexcept
+    {
+        return fields[static_cast<std::size_t>(col) - 1];
+    }
+
+    void reset_scopes(idx_t pos) noexcept
+    {
+        isa_key = kNoKey;
+        gs_key = kNoKey;
+        st_key = kNoKey;
+        isa_start = pos;
+        gs_start = pos;
+        st_start = pos;
+    }
+
+    void load_isa(const x12::Envelope &env, const x12::Delimiters &delims, idx_t pos)
+    {
+        isa_key = env.interchange_index;
+        isa_start = pos;
+        isa_sender.set(*field(Column::sender_id).vector, env.isa06);
+        isa_receiver.set(*field(Column::receiver_id).vector, env.isa08);
+        isa_control.set(*field(Column::interchange_control).vector, env.isa13);
+        isa_comp_sep.set_char(*field(Column::component_separator).vector, delims.component);
+        isa_rep_sep.set_char(*field(Column::repetition_separator).vector, delims.repetition);
+    }
+
+    void flush_isa(idx_t end)
+    {
+        if (isa_key == kNoKey || isa_start >= end) {
+            return;
+        }
+        auto &f_idx = field(Column::interchange_index);
+        fill_index_run(static_cast<std::uint64_t *>(f_idx.data), f_idx.validity, isa_start, end,
+                       isa_key);
+        auto &f_sender = field(Column::sender_id);
+        fill_string_run(static_cast<string_t *>(f_sender.data), f_sender.validity, isa_start, end,
+                        isa_sender.value, isa_sender.is_null);
+        auto &f_recv = field(Column::receiver_id);
+        fill_string_run(static_cast<string_t *>(f_recv.data), f_recv.validity, isa_start, end,
+                        isa_receiver.value, isa_receiver.is_null);
+        auto &f_ctrl = field(Column::interchange_control);
+        fill_string_run(static_cast<string_t *>(f_ctrl.data), f_ctrl.validity, isa_start, end,
+                        isa_control.value, isa_control.is_null);
+        auto &f_comp = field(Column::component_separator);
+        fill_string_run(static_cast<string_t *>(f_comp.data), f_comp.validity, isa_start, end,
+                        isa_comp_sep.value, isa_comp_sep.is_null);
+        auto &f_rep = field(Column::repetition_separator);
+        fill_string_run(static_cast<string_t *>(f_rep.data), f_rep.validity, isa_start, end,
+                        isa_rep_sep.value, isa_rep_sep.is_null);
+        isa_start = end;
+    }
+
+    void load_gs(const x12::Envelope &env, idx_t pos)
+    {
+        gs_key = env.group_index;
+        gs_start = pos;
+        gs_func.set(*field(Column::functional_id).vector, env.gs01);
+        gs_sender.set(*field(Column::application_sender).vector, env.gs02);
+        gs_receiver.set(*field(Column::application_receiver).vector, env.gs03);
+        gs_control.set(*field(Column::group_control).vector, env.gs06);
+        gs_version.set(*field(Column::version).vector, env.gs08);
+    }
+
+    void flush_gs(idx_t end)
+    {
+        if (gs_key == kNoKey || gs_start >= end) {
+            return;
+        }
+        auto &f_idx = field(Column::group_index);
+        fill_index_run(static_cast<std::uint64_t *>(f_idx.data), f_idx.validity, gs_start, end,
+                       gs_key);
+        auto &f_func = field(Column::functional_id);
+        fill_string_run(static_cast<string_t *>(f_func.data), f_func.validity, gs_start, end,
+                        gs_func.value, gs_func.is_null);
+        auto &f_sender = field(Column::application_sender);
+        fill_string_run(static_cast<string_t *>(f_sender.data), f_sender.validity, gs_start, end,
+                        gs_sender.value, gs_sender.is_null);
+        auto &f_recv = field(Column::application_receiver);
+        fill_string_run(static_cast<string_t *>(f_recv.data), f_recv.validity, gs_start, end,
+                        gs_receiver.value, gs_receiver.is_null);
+        auto &f_ctrl = field(Column::group_control);
+        fill_string_run(static_cast<string_t *>(f_ctrl.data), f_ctrl.validity, gs_start, end,
+                        gs_control.value, gs_control.is_null);
+        auto &f_ver = field(Column::version);
+        fill_string_run(static_cast<string_t *>(f_ver.data), f_ver.validity, gs_start, end,
+                        gs_version.value, gs_version.is_null);
+        gs_start = end;
+    }
+
+    void load_st(const x12::Envelope &env, idx_t pos)
+    {
+        st_key = env.transaction_index;
+        st_start = pos;
+        st_type.set(*field(Column::transaction_type).vector, env.st01);
+        st_control.set(*field(Column::transaction_control).vector, env.st02);
+    }
+
+    void flush_st(idx_t end)
+    {
+        if (st_key == kNoKey || st_start >= end) {
+            return;
+        }
+        auto &f_idx = field(Column::transaction_index);
+        fill_index_run(static_cast<std::uint64_t *>(f_idx.data), f_idx.validity, st_start, end,
+                       st_key);
+        auto &f_type = field(Column::transaction_type);
+        fill_string_run(static_cast<string_t *>(f_type.data), f_type.validity, st_start, end,
+                        st_type.value, st_type.is_null);
+        auto &f_ctrl = field(Column::transaction_control);
+        fill_string_run(static_cast<string_t *>(f_ctrl.data), f_ctrl.validity, st_start, end,
+                        st_control.value, st_control.is_null);
+        st_start = end;
+    }
+
+    void flush_all(idx_t end)
+    {
+        flush_st(end);
+        flush_gs(end);
+        flush_isa(end);
+    }
+
+    void reserve_rows(idx_t new_capacity)
+    {
+        finish();
+        ListVector::Reserve(list_vector, new_capacity);
+        capacity = ListVector::GetListCapacity(list_vector);
+        refresh();
+    }
+
     // Resizing a struct can invalidate all its field buffers.
     void refresh()
     {
@@ -70,12 +272,16 @@ class SegmentListWriter
         for (std::size_t i = 0; i < fields.size(); ++i) {
             fields[i].init(compat::struct_child(rows, i), i + 1);
         }
+        seg_idx_data = static_cast<std::uint64_t *>(field(Column::segment_index).data);
+        byte_off_data = static_cast<std::uint64_t *>(field(Column::byte_offset).data);
+        tag_vec = field(Column::tag).vector;
+        tag_data = static_cast<string_t *>(field(Column::tag).data);
     }
 
     void finish()
     {
-        for (const auto &field : fields) {
-            field.finish();
+        for (const auto &f : fields) {
+            f.finish();
         }
         ListVector::SetListSize(list_vector, size);
     }
@@ -84,6 +290,32 @@ class SegmentListWriter
     idx_t size;
     idx_t capacity;
     std::array<ColumnWriter, column_count - 1> fields{};
+
+    std::uint64_t *seg_idx_data = nullptr;
+    std::uint64_t *byte_off_data = nullptr;
+    Vector *tag_vec = nullptr;
+    string_t *tag_data = nullptr;
+
+    std::uint64_t isa_key = kNoKey;
+    idx_t isa_start = 0;
+    CachedString isa_sender;
+    CachedString isa_receiver;
+    CachedString isa_control;
+    CachedString isa_comp_sep;
+    CachedString isa_rep_sep;
+
+    std::uint64_t gs_key = kNoKey;
+    idx_t gs_start = 0;
+    CachedString gs_func;
+    CachedString gs_sender;
+    CachedString gs_receiver;
+    CachedString gs_control;
+    CachedString gs_version;
+
+    std::uint64_t st_key = kNoKey;
+    idx_t st_start = 0;
+    CachedString st_type;
+    CachedString st_control;
 };
 
 void parse(DataChunk &input, ExpressionState &, Vector &output)
@@ -108,6 +340,7 @@ void parse(DataChunk &input, ExpressionState &, Vector &output)
 
     compat::set_flat_size(output, input.size());
     auto *entries = compat::flat_data<list_entry_t>(output);
+    auto &out_validity = compat::flat_validity(output);
     SegmentListWriter writer(output);
     for (idx_t row = 0; row < input.size(); ++row) {
         const auto text_idx = text_data.sel->get_index(row);
@@ -117,18 +350,17 @@ void parse(DataChunk &input, ExpressionState &, Vector &output)
             (tolerant_vals && !tolerant_data.validity.RowIsValid(tol_idx)) ||
             (nulls_vals && !nulls_data.validity.RowIsValid(null_idx))) {
             entries[row] = {ListVector::GetListSize(output), 0};
-            FlatVector::SetNull(output, row, true);
+            out_validity.SetInvalid(row);
             continue;
         }
         const auto &text = texts[text_idx];
-        x12::MemorySource source({text.GetData(), static_cast<std::size_t>(text.GetSize())});
+        const std::string_view sv(text.GetData(), static_cast<std::size_t>(text.GetSize()));
         x12::Options options;
         options.tolerant = tolerant_vals && tolerant_vals[tol_idx];
         const bool nulls = nulls_vals && nulls_vals[null_idx];
         try {
-            x12::Reader reader(source, options);
-            writer.reset_document();
-            entries[row] = writer.append_document(reader, nulls);
+            x12::Reader reader(sv, options);
+            entries[row] = writer.append_document(sv, reader, nulls);
         } catch (const x12::Error &error) {
             throw InvalidInputException("x12_parse: %s", error.what());
         }

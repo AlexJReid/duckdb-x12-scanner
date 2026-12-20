@@ -4,11 +4,20 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <charconv>
 #include <chrono>
 #include <cstring>
 #include <optional>
 #include <utility>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <emmintrin.h>
+#define X12_SIMD_SSE2 1
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
+#define X12_SIMD_NEON 1
+#endif
 
 namespace x12 {
 namespace {
@@ -157,20 +166,25 @@ Error::Error(const Issue &issue) : std::runtime_error(format_issue(issue)), issu
 // Reader::StreamCursor
 
 Reader::StreamCursor::StreamCursor(ByteSource &source)
-    : source_(source), buf_(kReadBufferBytes)
+    : source_(&source), buf_(kReadBufferBytes), data_(buf_.data())
+{
+}
+
+Reader::StreamCursor::StreamCursor(std::string_view text) noexcept
+    : data_(text.data()), tail_(text.size())
 {
 }
 
 std::string_view Reader::StreamCursor::available() const noexcept
 {
-    return {buf_.data() + head_, tail_ - head_};
+    return {data_ + head_, tail_ - head_};
 }
 
 void Reader::StreamCursor::advance(std::size_t count) noexcept
 {
     head_ += count;
     offset_ += count;
-    if (head_ == tail_) {
+    if (head_ == tail_ && source_) {
         head_ = 0;
         tail_ = 0;
     }
@@ -180,6 +194,9 @@ bool Reader::StreamCursor::ensure(std::size_t count)
 {
     if (tail_ - head_ >= count) {
         return true;
+    }
+    if (!source_) {
+        return false;
     }
     if (head_ > 0) {
         const std::size_t remaining = tail_ - head_;
@@ -191,9 +208,11 @@ bool Reader::StreamCursor::ensure(std::size_t count)
     }
     if (buf_.size() < count) {
         buf_.resize(std::max(count, buf_.size() * 2));
+        data_ = buf_.data();
     }
     while (tail_ < count) {
-        const std::size_t got = source_.read(std::span<char>(buf_.data() + tail_, buf_.size() - tail_));
+        const std::size_t got =
+            source_->read(std::span<char>(buf_.data() + tail_, buf_.size() - tail_));
         if (got == 0) {
             return false;
         }
@@ -230,12 +249,12 @@ bool Reader::StreamCursor::skip_inter_segment_ws(char term, bool eol_term)
         }
         const std::size_t start = head_;
         if (!eol_term) {
-            while (head_ < tail_ && is_eol(buf_[head_])) {
+            while (head_ < tail_ && is_eol(data_[head_])) {
                 head_++;
             }
         } else {
             while (head_ < tail_) {
-                const char ch = buf_[head_];
+                const char ch = data_[head_];
                 if (ch == term || !(is_eol(ch) || ch == ' ' || ch == '\t')) {
                     break;
                 }
@@ -245,6 +264,9 @@ bool Reader::StreamCursor::skip_inter_segment_ws(char term, bool eol_term)
         offset_ += head_ - start;
         if (head_ < tail_) {
             return true;
+        }
+        if (!source_) {
+            return false;
         }
         head_ = 0;
         tail_ = 0;
@@ -348,6 +370,15 @@ Reader::Reader(ByteSource &source, Options options) : cursor_(source), options_(
     if (options_.max_transaction_bytes == 0) {
         throw std::invalid_argument("max_transaction_bytes must be positive");
     }
+    current_.elements.reserve(32);
+}
+
+Reader::Reader(std::string_view text, Options options) : cursor_(text), options_(options)
+{
+    if (options_.max_transaction_bytes == 0) {
+        throw std::invalid_argument("max_transaction_bytes must be positive");
+    }
+    current_.elements.reserve(32);
 }
 
 void Reader::clear_closed_envelope() noexcept
@@ -392,7 +423,57 @@ const Segment *Reader::next()
             if (!read_next_segment()) {
                 continue;
             }
-            validate_and_route();
+            const auto classify = [](std::string_view tag) noexcept -> ControlTag {
+                const std::size_t n = tag.size();
+                if (n == 2) {
+                    const unsigned int code =
+                        (static_cast<unsigned int>(static_cast<unsigned char>(tag[0])) << 8u) |
+                        static_cast<unsigned int>(static_cast<unsigned char>(tag[1]));
+                    switch (code) {
+                    case (static_cast<unsigned int>('S') << 8u) | static_cast<unsigned int>('E'):
+                        return ControlTag::se;
+                    case (static_cast<unsigned int>('S') << 8u) | static_cast<unsigned int>('T'):
+                        return ControlTag::st;
+                    case (static_cast<unsigned int>('G') << 8u) | static_cast<unsigned int>('S'):
+                        return ControlTag::gs;
+                    case (static_cast<unsigned int>('G') << 8u) | static_cast<unsigned int>('E'):
+                        return ControlTag::ge;
+                    default:
+                        return ControlTag::none;
+                    }
+                }
+                if (n == 3) {
+                    const unsigned int code =
+                        (static_cast<unsigned int>(static_cast<unsigned char>(tag[0])) << 16u) |
+                        (static_cast<unsigned int>(static_cast<unsigned char>(tag[1])) << 8u) |
+                        static_cast<unsigned int>(static_cast<unsigned char>(tag[2]));
+                    switch (code) {
+                    case (static_cast<unsigned int>('I') << 16u) |
+                        (static_cast<unsigned int>('E') << 8u) | static_cast<unsigned int>('A'):
+                        return ControlTag::iea;
+                    case (static_cast<unsigned int>('I') << 16u) |
+                        (static_cast<unsigned int>('S') << 8u) | static_cast<unsigned int>('A'):
+                        return ControlTag::isa;
+                    case (static_cast<unsigned int>('B') << 16u) |
+                        (static_cast<unsigned int>('I') << 8u) | static_cast<unsigned int>('N'):
+                        return ControlTag::bin;
+                    case (static_cast<unsigned int>('T') << 16u) |
+                        (static_cast<unsigned int>('A') << 8u) | static_cast<unsigned int>('1'):
+                        return ControlTag::ta1;
+                    default:
+                        return ControlTag::none;
+                    }
+                }
+                return ControlTag::none;
+            };
+            const ControlTag kind = classify(current_.tag);
+            if (kind == ControlTag::bin) [[unlikely]] {
+                raise("X12.SYNTAX.BINARY_UNSUPPORTED", "BIN");
+            }
+            if (kind == ControlTag::isa) [[unlikely]] {
+                raise("X12.ENVELOPE.ISA_NESTED", "ISA");
+            }
+            validate_and_route(kind);
         }
         next_segment_index_++;
         return &current_;
@@ -480,6 +561,187 @@ bool Reader::open_interchange()
 // ---------------------------------------------------------------------------------------------
 // Segment reading, splitting, and UTF-8 normalization
 
+bool Reader::try_read_and_split_fast()
+{
+    const std::string_view avail = cursor_.available();
+    if (avail.empty()) [[unlikely]] {
+        return false;
+    }
+    const char term = delimiters_.segment;
+    const char sep = delimiters_.element;
+    const char first = avail[0];
+    if (first == term || first == sep || first == '\0' || is_whitespace(first)) [[unlikely]] {
+        return false;
+    }
+
+    const std::size_t max_bytes = options_.max_transaction_bytes;
+    const std::size_t scan_limit = avail.size() > max_bytes ? max_bytes + 1 : avail.size();
+
+    current_.segment_index = next_segment_index_;
+    current_.byte_offset = current_offset_;
+    current_.elements.clear();
+
+    const char *const begin = avail.data();
+    const char *const end = begin + scan_limit;
+    const char *p = begin;
+    const char *field_start = begin;
+    bool have_tag = false;
+    bool has_non_ascii = false;
+    auto &elems = current_.elements;
+
+    auto emit_sep = [&](const char *sep_pos) {
+        const std::string_view field(field_start, static_cast<std::size_t>(sep_pos - field_start));
+        if (!have_tag) {
+            current_.tag = field;
+            have_tag = true;
+        } else {
+            elems.push_back(field);
+        }
+        field_start = sep_pos + 1;
+    };
+
+#if defined(X12_SIMD_SSE2)
+    {
+        const __m128i v_term = _mm_set1_epi8(term);
+        const __m128i v_sep = _mm_set1_epi8(sep);
+        const __m128i v_zero = _mm_setzero_si128();
+        __m128i v_or = _mm_setzero_si128();
+        while (p + 16 <= end) {
+            const __m128i chunk = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p));
+            const unsigned int m_term =
+                static_cast<unsigned int>(_mm_movemask_epi8(_mm_cmpeq_epi8(chunk, v_term)));
+            const unsigned int m_sep =
+                static_cast<unsigned int>(_mm_movemask_epi8(_mm_cmpeq_epi8(chunk, v_sep)));
+            const unsigned int m_nul =
+                static_cast<unsigned int>(_mm_movemask_epi8(_mm_cmpeq_epi8(chunk, v_zero)));
+            if (m_term != 0) {
+                const unsigned int t_idx = static_cast<unsigned int>(std::countr_zero(m_term));
+                const unsigned int before_mask = (1u << t_idx) - 1u;
+                if ((m_nul & before_mask) != 0) [[unlikely]] {
+                    return false;
+                }
+                const unsigned int m_hi =
+                    static_cast<unsigned int>(_mm_movemask_epi8(chunk)) & before_mask;
+                has_non_ascii = (m_hi != 0) || (_mm_movemask_epi8(v_or) != 0);
+                unsigned int seps = m_sep & before_mask;
+                while (seps != 0) {
+                    const unsigned int s_idx = static_cast<unsigned int>(std::countr_zero(seps));
+                    emit_sep(p + s_idx);
+                    seps &= seps - 1u;
+                }
+                p += t_idx;
+                goto found_term;
+            }
+            if (m_nul != 0) [[unlikely]] {
+                return false;
+            }
+            v_or = _mm_or_si128(v_or, chunk);
+            unsigned int seps = m_sep;
+            while (seps != 0) {
+                const unsigned int s_idx = static_cast<unsigned int>(std::countr_zero(seps));
+                emit_sep(p + s_idx);
+                seps &= seps - 1u;
+            }
+            p += 16;
+        }
+        has_non_ascii = (_mm_movemask_epi8(v_or) != 0);
+    }
+#elif defined(X12_SIMD_NEON)
+    if constexpr (std::endian::native == std::endian::little) {
+        const uint8x16_t v_term = vdupq_n_u8(static_cast<std::uint8_t>(term));
+        const uint8x16_t v_sep = vdupq_n_u8(static_cast<std::uint8_t>(sep));
+        const uint8x16_t v_zero = vdupq_n_u8(0);
+        uint8x16_t v_or = vdupq_n_u8(0);
+        constexpr std::uint64_t kNibbleLsb = 0x1111111111111111ULL;
+        auto nibble_mask = [](uint8x16_t cmp) noexcept -> std::uint64_t {
+            const uint8x8_t narrowed = vshrn_n_u16(vreinterpretq_u16_u8(cmp), 4);
+            return vget_lane_u64(vreinterpret_u64_u8(narrowed), 0) & kNibbleLsb;
+        };
+        while (p + 16 <= end) {
+            const uint8x16_t chunk = vld1q_u8(reinterpret_cast<const std::uint8_t *>(p));
+            const std::uint64_t m_term = nibble_mask(vceqq_u8(chunk, v_term));
+            const std::uint64_t m_sep = nibble_mask(vceqq_u8(chunk, v_sep));
+            const std::uint64_t m_nul = nibble_mask(vceqq_u8(chunk, v_zero));
+            if (m_term != 0) {
+                const unsigned int t_idx =
+                    static_cast<unsigned int>(std::countr_zero(m_term)) >> 2u;
+                const std::uint64_t before_mask = (std::uint64_t{1} << (t_idx * 4u)) - 1ULL;
+                if ((m_nul & before_mask) != 0) [[unlikely]] {
+                    return false;
+                }
+                const std::uint64_t m_hi =
+                    nibble_mask(vcgeq_u8(chunk, vdupq_n_u8(0x80u))) & before_mask;
+                has_non_ascii = (m_hi != 0) || ((vmaxvq_u8(v_or) & 0x80u) != 0);
+                std::uint64_t seps = m_sep & before_mask;
+                while (seps != 0) {
+                    const unsigned int s_idx =
+                        static_cast<unsigned int>(std::countr_zero(seps)) >> 2u;
+                    emit_sep(p + s_idx);
+                    seps &= seps - 1ULL;
+                }
+                p += t_idx;
+                goto found_term;
+            }
+            if (m_nul != 0) [[unlikely]] {
+                return false;
+            }
+            v_or = vorrq_u8(v_or, chunk);
+            std::uint64_t seps = m_sep;
+            while (seps != 0) {
+                const unsigned int s_idx =
+                    static_cast<unsigned int>(std::countr_zero(seps)) >> 2u;
+                emit_sep(p + s_idx);
+                seps &= seps - 1ULL;
+            }
+            p += 16;
+        }
+        has_non_ascii = (vmaxvq_u8(v_or) & 0x80u) != 0;
+    }
+#endif
+
+    {
+        unsigned int or_tail = 0;
+        while (p < end) {
+            const char c = *p;
+            if (c == term) {
+                has_non_ascii = has_non_ascii || ((or_tail & 0x80u) != 0);
+                goto found_term;
+            }
+            if (c == '\0') [[unlikely]] {
+                return false;
+            }
+            or_tail |= static_cast<unsigned char>(c);
+            if (c == sep) {
+                emit_sep(p);
+            }
+            ++p;
+        }
+        return false;
+    }
+
+found_term:
+    const std::size_t raw_len = static_cast<std::size_t>(p - begin);
+    if (raw_len > max_bytes) [[unlikely]] {
+        return false;
+    }
+    const char *last_end = p;
+    while (last_end > field_start && is_eol(last_end[-1])) [[unlikely]] {
+        --last_end;
+    }
+    const std::string_view last_field(field_start, static_cast<std::size_t>(last_end - field_start));
+    if (!have_tag) {
+        current_.tag = last_field;
+    } else {
+        elems.push_back(last_field);
+    }
+    cursor_.advance(raw_len + 1);
+    current_raw_size_ = raw_len;
+    if (has_non_ascii) [[unlikely]] {
+        normalize_non_ascii(raw_len);
+    }
+    return true;
+}
+
 bool Reader::read_next_segment()
 {
     const char term = delimiters_.segment;
@@ -492,6 +754,10 @@ bool Reader::read_next_segment()
     }
 
     current_offset_ = cursor_.offset();
+    if (try_read_and_split_fast()) [[likely]] {
+        return true;
+    }
+
     bool limit_hit = false;
     std::string_view raw;
     const ReadStatus status =
@@ -526,13 +792,6 @@ bool Reader::read_next_segment()
             raise("X12.ENVELOPE.SEGMENT_TERMINATOR", "UNK");
         }
         add_warning("X12.ENVELOPE.SEGMENT_TERMINATOR");
-    }
-
-    if (current_.tag == "BIN") {
-        raise("X12.SYNTAX.BINARY_UNSUPPORTED", "BIN");
-    }
-    if (current_.tag == "ISA") {
-        raise("X12.ENVELOPE.ISA_NESTED", "ISA");
     }
     return true;
 }
@@ -583,8 +842,13 @@ void Reader::split_and_decode(std::string_view raw)
         return;
     }
 
+    normalize_non_ascii(raw.size());
+}
+
+void Reader::normalize_non_ascii(std::size_t raw_size)
+{
     utf8_scratch_.clear();
-    utf8_scratch_.reserve(raw.size() * 3);
+    utf8_scratch_.reserve(raw_size * 3);
     bool decoded_cp1252 = false;
 
     auto normalize = [&](std::string_view field) -> std::pair<std::size_t, std::size_t> {
@@ -618,23 +882,29 @@ void Reader::split_and_decode(std::string_view raw)
 // ---------------------------------------------------------------------------------------------
 // Envelope state machine
 
-void Reader::validate_and_route()
+void Reader::validate_and_route(ControlTag kind)
 {
     if (scope_ == Scope::transaction) {
-        handle_transaction_segment();
+        handle_transaction_segment(kind);
         return;
     }
-    if (current_.tag == "GS") {
+    switch (kind) {
+    case ControlTag::gs:
         handle_gs();
-    } else if (current_.tag == "ST") {
+        break;
+    case ControlTag::st:
         handle_st();
-    } else if (current_.tag == "TA1") {
+        break;
+    case ControlTag::ta1:
         handle_ta1();
-    } else if (current_.tag == "GE") {
+        break;
+    case ControlTag::ge:
         handle_ge();
-    } else if (current_.tag == "IEA") {
+        break;
+    case ControlTag::iea:
         handle_iea();
-    } else {
+        break;
+    default:
         raise("X12.ENVELOPE.SEGMENT_OUTSIDE_GROUP", "UNK");
     }
 }
@@ -687,17 +957,19 @@ void Reader::handle_st()
     transaction_segments_ = 1;
 }
 
-void Reader::handle_transaction_segment()
+void Reader::handle_transaction_segment(ControlTag kind)
 {
-    if (current_.tag == "ST" || current_.tag == "GS" || current_.tag == "GE" ||
-        current_.tag == "IEA") {
+    if (kind == ControlTag::none || kind == ControlTag::ta1) [[likely]] {
+        charge_transaction_bytes(current_raw_size_ + 1);
+        transaction_segments_++;
+        return;
+    }
+    if (kind == ControlTag::st || kind == ControlTag::gs || kind == ControlTag::ge ||
+        kind == ControlTag::iea) {
         raise("X12.ENVELOPE.TRANSACTION_NESTING", current_.tag);
     }
     charge_transaction_bytes(current_raw_size_ + 1);
     transaction_segments_++;
-    if (current_.tag != "SE") {
-        return;
-    }
 
     enforce_trailer(check_count(transaction_segments_), "X12.ENVELOPE.SE_COUNT", "SE", 1);
     enforce_trailer(check_control(envelope_.st02), "X12.ENVELOPE.SE_CONTROL", "SE", 2);
