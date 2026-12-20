@@ -2,7 +2,7 @@
 
 **Use DuckDB over X12 files.**
 
-This extension lets you query X12 EDI straight from DuckDB. You get one row per segment, including envelopes. Query the elements directly with SQL or map them to typed columns and export the results to Parquet. On an Apple M4, a `count(*)` across 128 synthetic 855 files reads just over 2 GB in 0.41 seconds. See the [benchmarks](#benchmarks) for the full setup.
+This extension lets you query X12 EDI straight from DuckDB. You get one row per segment, including envelopes. Query the elements directly with SQL or map them to typed columns and export the results to Parquet. On an Apple M4, a `count(*)` across 128 synthetic 855 files reads just over 2 GB in 0.26 seconds. See the [benchmarks](#benchmarks) for the full setup.
 
 [X12](https://x12.org/) is a venerable EDI incumbent, dating back to the early 1980s (like the author of this repo), that still quietly moves a lot of money (unlike the author). It covers retail and supply chain paperwork (purchase orders, invoices, acknowledgements, ship notices: 850, 810, 855, 856), freight and logistics (load tenders, freight bills, shipment status: 204, 210, 214), healthcare (claims, remittances, eligibility: 837, 835, 270/271), and corporate banking/payments (820, 823). It looks like this:
 
@@ -426,18 +426,18 @@ Apple M4 (10 cores, 16 GB), AppleClang 17.0.0 release build. Four 128 MB files (
 `scripts/bench.sh 16 128` (128 × 16 MB, 2.05 GB, 94.0M segments): `count(*)` took
 0.258 s, 7,951 MB/s (365.0M segments/s), about 5.6× the single-file rate.
 
-Apple M2 (8 cores, 16 GB), AppleClang 17.0.0 release build. Three 64 MB files (`scripts/bench.sh 64 3`), 2,927,454 segments each.
+Apple M2 (8 cores, 16 GB), AppleClang 17.0.0 release build. Same files.
 
 | query | seconds | MB/s | M segments/s |
 |---|---:|---:|---:|
-| `count(*)`, one file | 0.065 | 983 | 45.0 |
-| tag + elements, one file | 0.145 | 442 | 20.2 |
-| wide, one file | 0.212 | 302 | 13.8 |
-| PO1 line items, one file | 0.146 | 440 | 20.1 |
-| `count(*)`, 3 files in parallel | 0.069 | 2790 | 127.6 |
-| `x12_parse` over `read_blob`, one file | 0.129 | 497 | 22.7 |
+| `count(*)`, one file | 0.128 | 997 | 45.6 |
+| tag + elements, one file | 0.284 | 450 | 20.6 |
+| wide, one file | 0.412 | 311 | 14.2 |
+| PO1 line items, one file | 0.282 | 453 | 20.7 |
+| `count(*)`, 4 files in parallel | 0.136 | 3756 | 171.7 |
+| `x12_parse` over `read_blob`, one file | 0.258 | 496 | 22.7 |
 
-128 × 16 MB: `count(*)` took 0.420 s, 4,876 MB/s (223.8M segments/s), about 5.0× the single-file rate.
+128 × 16 MB: `count(*)` took 0.420 s, 4,876 MB/s (223.8M segments/s), about 4.9× the single-file rate.
 
 ### GitHub Actions runners
 
