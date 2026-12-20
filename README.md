@@ -439,21 +439,21 @@ Apple M2 (8 cores, 16 GB), AppleClang 17.0.0 release build. Same files.
 Four 128 MB files (5,849,824 segments each, `scripts/bench.sh 128 4`) on the
 four release builds:
 
-- **`linux_amd64`** (`ubuntu-24.04`): AMD EPYC 9V74, 4 cores, GCC 13.3.0
+- **`linux_amd64`** (`ubuntu-24.04`): Intel Xeon Platinum 8370C, 4 cores, GCC 13.3.0
 - **`linux_arm64`** (`ubuntu-24.04-arm`): ARM64, 4 cores, GCC 13.3.0
 - **`osx_arm64`** (`macos-15`): Apple M1 (virtual), 3 cores, AppleClang 17.0.0
 - **`windows_amd64`** (`windows-2025`): AMD EPYC 7763, 4 cores, MSVC 19.52
 
 | query | `linux_amd64` | `linux_arm64` | `osx_arm64` | `windows_amd64` |
 |---|---:|---:|---:|---:|
-| `count(*)`, one file | 0.201 s · 638 MB/s | 0.209 s · 612 MB/s | 0.288 s · 445 MB/s | 0.412 s · 311 MB/s |
-| tag + elements, one file | 0.650 s · 197 MB/s | 0.479 s · 267 MB/s | 0.520 s · 246 MB/s | 0.744 s · 172 MB/s |
-| wide, one file | 0.958 s · 134 MB/s | 0.760 s · 168 MB/s | 0.873 s · 147 MB/s | 1.540 s · 83 MB/s |
-| PO1 line items, one file | 0.619 s · 207 MB/s | 0.473 s · 271 MB/s | 0.490 s · 261 MB/s | 0.962 s · 133 MB/s |
-| `count(*)`, 4 files in parallel | 0.370 s · 1,383 MB/s | 0.210 s · 2,436 MB/s | 0.569 s · 899 MB/s | 0.808 s · 633 MB/s |
-| `x12_parse` over `read_blob`, one file | 2.162 s · 59 MB/s | 1.328 s · 96 MB/s | 2.698 s · 47 MB/s | 2.527 s · 51 MB/s |
+| `count(*)`, one file | 0.160 s · 799 MB/s | 0.179 s · 715 MB/s | 0.169 s · 758 MB/s | 0.300 s · 427 MB/s |
+| tag + elements, one file | 0.682 s · 188 MB/s | 0.565 s · 227 MB/s | 0.372 s · 344 MB/s | 0.700 s · 183 MB/s |
+| wide, one file | 0.851 s · 150 MB/s | 0.725 s · 177 MB/s | 0.555 s · 231 MB/s | 1.140 s · 112 MB/s |
+| PO1 line items, one file | 0.636 s · 201 MB/s | 0.576 s · 222 MB/s | 0.403 s · 318 MB/s | 0.774 s · 165 MB/s |
+| `count(*)`, 4 files in parallel | 0.389 s · 1,318 MB/s | 0.180 s · 2,840 MB/s | 0.445 s · 1,150 MB/s | 0.476 s · 1,076 MB/s |
+| `x12_parse` over `read_blob`, one file | 1.156 s · 111 MB/s | 0.920 s · 139 MB/s | 1.149 s · 111 MB/s | 1.099 s · 116 MB/s |
 
-Peak throughput on `linux_arm64` is 111.3M segments/s (3.98× single-file across 4
+Peak throughput on `linux_arm64` is 129.8M segments/s (3.98× single-file across 4
 cores); `osx_arm64` runs 4 files across 3 cores in two waves.
 
 ### Run it on your machine
