@@ -79,11 +79,14 @@ LIMIT 5;
 ## Which extension should I use?
 
 `x12_scanner` works at the segment level across X12 transaction sets. Its
-low-level table function, `read_x12`, streams segment rows and validates
-envelopes. The business context comes from the SQL views and helper macros you
-write for each transaction set and trading partner. The
-[invoice views below](#810-invoice) show how to turn those rows into headers,
-line items, and charges.
+low-level table function, `read_x12`, uses a single-pass 16-byte SIMD scanner
+(ARM64 NEON, x86-64 SSE2, scalar fallback) to stream segment rows in parallel
+across files with projection pushdown and strict envelope validation — roughly
+4×–58× faster than the community `x12` extension on overlapping workloads (see
+[vs. community `x12`](#vs-community-x12)). The business context comes from the
+SQL views and helper macros you write for each transaction set and trading
+partner. The [invoice views below](#810-invoice) show how to turn those rows
+into headers, line items, and charges.
 
 The community `x12` extension handles lookups such as the first transaction
 type, delimiters, segment count, or elements from a particular segment in a
@@ -460,6 +463,33 @@ four release builds:
 
 Peak throughput on `linux_arm64` is 129.8M segments/s (3.98× single-file across 4
 cores); `osx_arm64` runs 4 files across 3 cores in two waves.
+
+### vs. community `x12`
+
+Overlapping operations on the same synthetic 855 workloads: Apple M2 (8 cores,
+16 GB), DuckDB 2.0.1, `x12_scanner` `v0.0.19` (`osx_arm64` release binary) vs.
+community `x12` (`3390c59`), warm OS page cache, fastest of three runs.
+
+| workload | `x12_scanner` (`v0.0.19`) | community `x12` (`3390c59`) | speedup |
+|---|---:|---:|---:|
+| count segments, 1 × 128 MB file (5.85M segs) | 0.134 s · 956 MB/s | 1.526 s · 84 MB/s | 11.4× |
+| count segments, 4 × 128 MB files (512 MB) | 0.144 s · 3,555 MB/s | 5.997 s · 85 MB/s | 41.6× |
+| count segments, 128 × 16 MB files (2.05 GB) | 0.409 s · 5,003 MB/s | 23.810 s · 86 MB/s | 58.2× |
+| count segments, 128 MB in-memory `VARCHAR` (`x12_parse`) | 0.261 s · 490 MB/s | 1.464 s · 87 MB/s | 5.6× |
+| count segments, 10,000 × 2.4 KB in-memory docs (23.8 MB) | 0.066 s · 359 MB/s | 0.245 s · 97 MB/s | 3.7× |
+| first transaction type, 1 × 128 MB file | 0.0003 s (streaming `LIMIT 1`) | 1.500 s · 85 MB/s | ~5,000× |
+| extract `PO1` elements, 1 × 128 MB file | 0.257 s · 498 MB/s (all 1.75M `PO1`s) | 2.190 s · 58 MB/s (1 segment) | 8.5× |
+
+`x12_scanner` combines a 16-byte SIMD scanner (ARM64 NEON / x86-64 SSE2),
+streaming I/O with early stop on `LIMIT`, one-file-per-thread parallelism, and
+zero-copy parsing in `x12_parse` — even though `x12_parse` materializes full
+segment/element structs and validates envelopes while `x12_segment_count` only
+counts transaction segments (`read_x12` also counts the 4 envelope segments per
+file; filtering to transaction segments only took 0.140 s / 914 MB/s on one
+128 MB file). Community `x12` is a better fit when you need UN-EDIFACT support
+or header-only delimiter sniffing on an existing `VARCHAR` column
+(`x12_delimiters` across the 10,000 in-memory docs took 0.003 s, as it only
+inspects the ISA prefix).
 
 ### Run it on your machine
 
