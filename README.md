@@ -425,14 +425,36 @@ Apple M2 (8 cores, 16 GB), AppleClang 17.0.0 release build. Same files.
 
 | query | seconds | MB/s | M segments/s |
 |---|---:|---:|---:|
-| `count(*)`, one file | 0.104 | 617 | 28.2 |
-| tag + elements, one file | 0.188 | 341 | 15.6 |
-| wide, one file | 0.310 | 206 | 9.4 |
-| PO1 line items, one file | 0.199 | 321 | 14.7 |
-| `count(*)`, 3 files in parallel | 0.109 | 1762 | 80.6 |
-| `x12_parse` over `read_blob`, one file | 0.407 | 157 | 7.2 |
+| `count(*)`, one file | 0.065 | 983 | 45.0 |
+| tag + elements, one file | 0.145 | 442 | 20.2 |
+| wide, one file | 0.212 | 302 | 13.8 |
+| PO1 line items, one file | 0.146 | 440 | 20.1 |
+| `count(*)`, 3 files in parallel | 0.069 | 2790 | 127.6 |
+| `x12_parse` over `read_blob`, one file | 0.129 | 497 | 22.7 |
 
-128 × 16 MB: `count(*)` took 0.639 s, 3,204 MB/s, about 5.2× the single-file rate.
+128 × 16 MB: `count(*)` took 0.420 s, 4,876 MB/s (223.8M segments/s), about 5.0× the single-file rate.
+
+### GitHub Actions runners
+
+Four 128 MB files (5,849,824 segments each, `scripts/bench.sh 128 4`) on the
+four release builds:
+
+- **`linux_amd64`** (`ubuntu-24.04`): AMD EPYC 9V74, 4 cores, GCC 13.3.0
+- **`linux_arm64`** (`ubuntu-24.04-arm`): ARM64, 4 cores, GCC 13.3.0
+- **`osx_arm64`** (`macos-15`): Apple M1 (virtual), 3 cores, AppleClang 17.0.0
+- **`windows_amd64`** (`windows-2025`): AMD EPYC 7763, 4 cores, MSVC 19.52
+
+| query | `linux_amd64` | `linux_arm64` | `osx_arm64` | `windows_amd64` |
+|---|---:|---:|---:|---:|
+| `count(*)`, one file | 0.201 s · 638 MB/s | 0.209 s · 612 MB/s | 0.288 s · 445 MB/s | 0.412 s · 311 MB/s |
+| tag + elements, one file | 0.650 s · 197 MB/s | 0.479 s · 267 MB/s | 0.520 s · 246 MB/s | 0.744 s · 172 MB/s |
+| wide, one file | 0.958 s · 134 MB/s | 0.760 s · 168 MB/s | 0.873 s · 147 MB/s | 1.540 s · 83 MB/s |
+| PO1 line items, one file | 0.619 s · 207 MB/s | 0.473 s · 271 MB/s | 0.490 s · 261 MB/s | 0.962 s · 133 MB/s |
+| `count(*)`, 4 files in parallel | 0.370 s · 1,383 MB/s | 0.210 s · 2,436 MB/s | 0.569 s · 899 MB/s | 0.808 s · 633 MB/s |
+| `x12_parse` over `read_blob`, one file | 2.162 s · 59 MB/s | 1.328 s · 96 MB/s | 2.698 s · 47 MB/s | 2.527 s · 51 MB/s |
+
+Peak throughput on `linux_arm64` is 111.3M segments/s (3.98× single-file across 4
+cores); `osx_arm64` runs 4 files across 3 cores in two waves.
 
 ### Run it on your machine
 
@@ -453,8 +475,10 @@ builds the benchmark executable, and generates synthetic 855 files. Set
 `DUCKDB_X12_EXTENSION` to benchmark another compatible release binary.
 
 DuckDB's reusable GitHub Actions workflow builds the extension and runs the
-SQLLogicTests. The optional benchmark job uses that workflow's binary to run
-this project's benchmark.
+SQLLogicTests. The benchmark job uses the Linux x86-64 release binary on pushes
+to `main` and pull requests that trigger CI. To benchmark all four release
+platforms, run the workflow manually with `bench` enabled. Results appear in the
+GitHub Actions run summary.
 
 ## References
 
