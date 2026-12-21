@@ -41,9 +41,17 @@ More examples [below](#example-views-and-queries).
 
 ## Getting started
 
-Install the signed extension from this project's HTTPS repository. It serves
-DuckDB 2.0.1 on Linux x64 and arm64, macOS arm64, and Windows x64. Run the
-examples from the root of this checkout so the relative file paths resolve.
+Install the extension from DuckDB's community repository:
+
+```sql
+INSTALL x12_scanner FROM community;
+LOAD x12_scanner;
+```
+
+Alternatively, install the signed extension from this project's HTTPS
+repository. It serves DuckDB 2.0.1 on Linux x64 and arm64, macOS arm64, and
+Windows x64. Run the examples from the root of this checkout so the relative
+file paths resolve.
 
 ```sql
 SET allow_extension_repositories = 'allowed';
