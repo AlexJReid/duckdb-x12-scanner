@@ -89,8 +89,8 @@ LIMIT 5;
 `x12_scanner` works at the segment level across X12 transaction sets. Its
 low-level table function, `read_x12`, uses a single-pass 16-byte SIMD scanner
 (ARM64 NEON, x86-64 SSE2, scalar fallback) to stream segment rows in parallel
-across files with projection pushdown and strict envelope validation — roughly
-4×–58× faster than the community `x12` extension on overlapping workloads (see
+across files with projection pushdown and strict envelope validation:
+up to 58x faster than the community `x12` extension on overlapping workloads (see
 [vs. community `x12`](#vs-community-x12)). The business context comes from the
 SQL views and helper macros you write for each transaction set and trading
 partner. The [invoice views below](#810-invoice) show how to turn those rows
