@@ -133,6 +133,11 @@ and universal segments (`N1`, `NM1`, `REF`, `DTM`/`DTP`). Enable them per
 session with `PRAGMA x12_macros;` (or on load with `x12_scanner_macros = true`);
 see [MACROS.md](MACROS.md) for the full reference.
 
+For example, decoding an invoice total (`TDS01`) takes just
+`x12.nn(elements[1]) AS invoice_total`. Without the macro, each query would
+need to trim the value, check that it is an integer, and scale it by `0.01`
+using exact decimal arithmetic.
+
 ## Example views and queries
 
 These examples enable the built-in `x12` helper macros ([MACROS.md](MACROS.md))
