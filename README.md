@@ -41,6 +41,8 @@ More examples [below](#example-views-and-queries).
 
 ## Getting started
 
+Run the query examples from the root of this checkout so the relative file paths resolve.
+
 Install the extension from DuckDB's community repository:
 
 ```sql
@@ -50,8 +52,7 @@ LOAD x12_scanner;
 
 Alternatively, install the signed extension from this project's HTTPS
 repository. It serves DuckDB 2.0.1 on Linux x64 and arm64, macOS arm64, and
-Windows x64. Run the examples from the root of this checkout so the relative
-file paths resolve.
+Windows x64.
 
 ```sql
 SET allow_extension_repositories = 'allowed';
@@ -89,9 +90,9 @@ LIMIT 5;
 `x12_scanner` works at the segment level across X12 transaction sets. Its
 low-level table function, `read_x12`, uses a single-pass 16-byte SIMD scanner
 (ARM64 NEON, x86-64 SSE2, scalar fallback) to stream segment rows in parallel
-across files with projection pushdown and strict envelope validation:
-up to 58x faster than the community `x12` extension on overlapping workloads (see
-[vs. community `x12`](#vs-community-x12)). The business context comes from the
+across files with projection pushdown and strict envelope validation. In the
+128-file segment-count benchmark, it ran about 58 times faster than the community
+`x12` extension. See [vs. community `x12`](#vs-community-x12). The business context comes from the
 SQL views and helper macros you write for each transaction set and trading
 partner. The [invoice views below](#810-invoice) show how to turn those rows
 into headers, line items, and charges.
@@ -113,7 +114,12 @@ SELECT transaction_control, elements[7] AS sku, elements[2]::INT AS qty
 FROM read_x12('samples/orders.edi')
 WHERE tag = 'PO1';
 
--- Globs, or X12 string sitting in a column: x12_parse returns a list of segment structs.
+-- read_x12 also accepts globs directly, including in a list of paths.
+SELECT filename, tag, elements
+FROM read_x12('samples/*.edi');
+
+-- For X12 content in a BLOB or VARCHAR column, x12_parse returns a list of segment structs.
+-- Here read_blob supplies the BLOB column.
 SELECT f.filename, s.tag, s.elements
 FROM read_blob('samples/*.edi') f, unnest(x12_parse(f.content)) AS u(s);
 ```
@@ -131,8 +137,8 @@ The default size limit is 64 MiB per transaction or segment. Set the named
 scalar macros for X12 dates, times, implied decimals, composites, and qualifier
 pairs, plus table functions taking subqueries for loop and `HL` reconstruction,
 transaction summaries, warnings, and universal segments (`N1`, `NM1`, `REF`,
-`DTM`/`DTP`). Both inline into DuckDB's query plan so filter and projection
-pushdown into `read_x12` still apply. Enable them per session with
+`DTM`/`DTP`). DuckDB can push column projections down to `read_x12` where the
+query allows it. Enable the helpers per session with
 `PRAGMA x12_macros;` (or on load with `x12_scanner_macros = true`);
 see [MACROS.md](MACROS.md) for the full reference.
 
@@ -163,7 +169,7 @@ Enable the `x12` helpers and create this view before running the invoice example
 ```sql
 PRAGMA x12_macros;
 
--- Point downstream views at read_x12(...) or a read_blob(...) glob.
+-- Point downstream views at read_x12 with a path or glob.
 CREATE OR REPLACE VIEW x12_raw AS
 SELECT * FROM read_x12('test/fixtures/invoice_810_legacy.edi', empty_as_null = true);
 ```
@@ -201,7 +207,7 @@ WHERE transaction_type = '810'
   AND transaction_index IS NOT NULL
 GROUP BY ALL;
 
--- One row per line item (IT1 + trailing PID descriptions, stopping before TDS/CTT/SE).
+-- One row per line item (IT1 and any PID descriptions in its loop).
 CREATE OR REPLACE VIEW v_810_lines AS
 SELECT
     filename,
