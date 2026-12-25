@@ -1,0 +1,234 @@
+# X12 SQL Macros
+
+`x12_scanner` embeds a library of generic X12 scalar and table SQL macros
+([`sql/scalars.sql`](sql/scalars.sql), [`sql/tables.sql`](sql/tables.sql)) for
+decoding X12 data elements, reconstructing loops and `HL` hierarchies, and
+extracting universal X12 segments (`N1`, `NM1`, `REF`, `DTM`/`DTP`).
+
+Because these are pure DuckDB SQL macros, DuckDB inlines them during query
+planning so filter and column projection pushdown into `read_x12` still apply.
+
+## Opting in
+
+Macro registration is **opt-in**. Loading `x12_scanner` registers only
+`read_x12`, `x12_parse`, `x12_pair`, the `x12_scanner_macros` setting, and
+`PRAGMA x12_macros` by default.
+
+### Enable in a SQL session
+
+```sql
+LOAD x12_scanner;
+PRAGMA x12_macros;
+-- or:
+SET x12_scanner_macros = true;
+```
+
+### Enable automatically on `LOAD`
+
+Pass `x12_scanner_macros = true` in your DuckDB `DBConfig` (Python `config=`,
+C API `duckdb_set_config`, etc.) before loading the extension, or use `-cmd` /
+`~/.duckdbrc` in the CLI:
+
+```sh
+duckdb -cmd "LOAD x12_scanner; PRAGMA x12_macros;"
+```
+
+```python
+import duckdb
+
+con = duckdb.connect(config={"x12_scanner_macros": "true"})
+con.sql("LOAD x12_scanner")
+```
+
+### Scoping and catalogue guarantees
+
+- Macros register as temporary internal entries in the `system.x12` schema, so
+  they work on `-readonly` databases and leave `.duckdb` files untouched.
+- Enabling macros appends `system.x12` after `main` on `search_path`. Both
+  schema-qualified calls (`x12.dt(...)`, `FROM x12.parties('x12_raw')`) and
+  unqualified calls (`dt(...)`, `FROM parties('x12_raw')`) work, while user
+  tables, views, and macros in `main` or `temp` always take precedence.
+- Run `SET x12_scanner_macros = false;` to remove `system.x12` from the current
+  session's `search_path`.
+- Inspect all registered macros and their descriptions with:
+
+  ```sql
+  SELECT function_name, function_type, parameters, description
+  FROM duckdb_functions()
+  WHERE schema_name = 'x12'
+  ORDER BY function_type, function_name;
+  ```
+
+---
+
+## Scalar macros
+
+| Macro | Returns | Purpose |
+| --- | --- | --- |
+| `x12.elem(elements, idx)` | `VARCHAR` | 1-based element lookup normalizing `''` and out-of-range/`idx < 1` indices to `NULL` (even when `empty_as_null = false`). |
+| `x12.num(val)` | `DECIMAL(18, 4)` | Parse an X12 `R` explicit-decimal numeric string (`'24.50'`, `'-3.125'`). Empty or malformed inputs return `NULL`. |
+| `x12.n0(val)` | `BIGINT` | Parse an X12 `N0` integer (`CTT01`, `SE01`, counts). Empty or non-integer inputs return `NULL`. |
+| `x12.nn(val)` | `DECIMAL(18, 2)` | Parse an X12 `N2` implied-2-decimal integer (`'29400'` $\rightarrow$ `294.00`, `'-1500'` $\rightarrow$ `-15.00`) using exact `DECIMAL` arithmetic. Rejects explicit decimals (`'12.5'` $\rightarrow$ `NULL`). |
+| `x12.nn(val, scale)` | `DECIMAL(18, 4)` | Parse an X12 `Nn` implied-decimal integer with explicit `scale` (`0..9`). |
+| `x12.dt(val)` | `DATE` | Parse an 8-digit `CCYYMMDD` (`D8`, `BIG01`) or 6-digit `YYMMDD` (`D6`, `ISA09`, `TA102`, legacy `GS04`) date. |
+| `x12.dt_range(val)` | `STRUCT(start_date DATE, end_date DATE)` | Parse an `RD8`/`RD6` date range (`'20260409-20260410'`) or single `D8`/`D6` date (`start_date = end_date`). |
+| `x12.tm(val)` | `TIME` | Parse an X12 `TM` time string (`HHMM`, `HHMMSS`, `HHMMSSD`, or `HHMMSSDD`). |
+| `x12.comp(elem, sep := ':')` | `VARCHAR[]` | Split a composite element on `component_separator` (`'HC:99213'` $\rightarrow$ `['HC', '99213']`). |
+| `x12.comp(elem, sep, idx)` | `VARCHAR` | Extract the 1-based sub-element from a composite element, returning `NULL` for empty sub-elements (`'HC:99213::25'`, `':'`, `3` $\rightarrow$ `NULL`). |
+| `x12.rep(elem, rep_sep := '^')` | `VARCHAR[]` | Split a 5010 repeated element on `repetition_separator`. Safely returns `[elem]` when `rep_sep` is `NULL` (4010 interchanges). |
+| `x12.pair_any(elements, start_idx, qualifiers)` | `VARCHAR` | Return the first non-empty value matching any qualifier in `qualifiers` (in priority order) starting at 1-based `start_idx`. |
+| `x12.pairs(elements, start_idx := 1)` | `MAP(VARCHAR, VARCHAR)` | Collect all non-empty alternating `(qualifier, value)` pairs starting at `start_idx` into a map (first-match-wins on duplicate qualifiers). |
+| `x12.tx_key([filename,] interchange_index, group_index, transaction_index)` | `STRUCT` | Pack transaction envelope coordinates (3-arg or 4-arg) into a struct key. |
+
+### Scalar examples
+
+```sql
+PRAGMA x12_macros;
+
+SELECT
+    x12.dt('260315')                                         AS isa_date,
+    x12.dt_range('20260409-20260410')                        AS statement_period,
+    x12.tm('14253075')                                       AS event_time,
+    x12.nn('69300')                                          AS tds_total,
+    x12.comp('HC:99213::25', ':', 2)                         AS cpt_code,
+    x12.pair_any(['1', '12', 'EA', '24.50', '', 'VN', 'SKU-4410', 'UP', '012345678905'],
+                 6, ['UP', 'EN', 'VN'])                      AS preferred_id,
+    x12.pairs(['1', '12', 'EA', '24.50', '', 'VN', 'SKU-4410', 'UP', '012345678905'], 6)
+                                                             AS all_ids;
+```
+
+---
+
+## Table macros
+
+Every table macro takes `rel` — the name of a table, temporary table, or view
+over segment rows from `read_x12(...)`, `unnest(x12_parse(...))` (with or
+without a `filename` column), or an exported Parquet file.
+
+### `x12.transactions(rel)`
+
+One row per `ST`..`SE` transaction (plus standalone `TA1` acknowledgements):
+`filename`, `interchange_index`, `group_index`, `transaction_index`,
+`sender_id`, `receiver_id`, `interchange_control`, `functional_id`,
+`application_sender`, `application_receiver`, `group_control`, `version`,
+`transaction_type`, `transaction_control`, `start_segment_index`,
+`end_segment_index`, `segment_count`, `byte_offset`, and `warning_segments`.
+
+```sql
+CREATE OR REPLACE VIEW x12_batch AS
+SELECT * FROM read_x12(['samples/*.edi', 'test/fixtures/ack_ta1.edi']);
+
+SELECT filename, sender_id, transaction_type, version, segment_count
+FROM x12.transactions('x12_batch');
+```
+
+### `x12.warnings(rel)`
+
+Unnests `warnings` across a tolerant scan with full envelope and byte-offset
+context (`filename`, `interchange_index`, `group_index`, `transaction_index`,
+`sender_id`, `receiver_id`, `interchange_control`, `group_control`,
+`transaction_type`, `transaction_control`, `segment_index`, `byte_offset`,
+`tag`, `warning`).
+
+```sql
+CREATE OR REPLACE VIEW x12_tolerant AS
+SELECT * FROM read_x12('test/fixtures/warn_855_ge_control.edi', tolerant = true);
+
+SELECT filename, segment_index, tag, warning FROM x12.warnings('x12_tolerant');
+```
+
+### `x12.loops(rel, start_tag, stop_tags := ['CTT', 'TDS', 'SE'])`
+
+Reconstructs flat repeating loops (`PO1`, `IT1`, `LIN`, `LX`, `CLP`, `ENT`,
+etc.). Preserves all columns of `rel` and appends a 1-based `loop_index` per
+transaction, excluding header segments before the first `start_tag` and
+summary/trailer segments from `stop_tags` onward.
+
+```sql
+CREATE OR REPLACE VIEW x12_orders AS
+SELECT * FROM read_x12('samples/orders.edi');
+
+SELECT
+    transaction_control,
+    loop_index,
+    any_value(x12.pair_any(elements, 6, ['UP', 'VP', 'VN'])) FILTER (WHERE tag = 'PO1') AS sku,
+    any_value(x12.num(elements[2]))                          FILTER (WHERE tag = 'PO1') AS qty,
+    any_value(x12.num(elements[4]))                          FILTER (WHERE tag = 'PO1') AS unit_price,
+    string_agg(x12.elem(elements, 5), ' ' ORDER BY segment_index) FILTER (WHERE tag = 'PID') AS description
+FROM x12.loops('x12_orders', 'PO1')
+GROUP BY transaction_control, loop_index
+ORDER BY loop_index;
+```
+
+### `x12.hl_tree(rel)`
+
+Unrolls universal X12 `HL` hierarchies (`HL01` ID, `HL02` parent ID, `HL03`
+level code, `HL04` child code — shared by 856 ASNs, 837 claims, 270/271
+eligibility, and 276/277 claim status). Preserves all columns of `rel` inside
+the `HL` region and appends `hl_loop`, `hl_id`, `parent_hl_id`, `level_code`,
+`child_code`, `depth`, `hl_path` (`VARCHAR[]`), and `level_path` (`VARCHAR[]`),
+with cycle and duplicate-ID protection.
+
+```sql
+CREATE OR REPLACE VIEW x12_asn AS
+SELECT * FROM read_x12('samples/ship_notice_856.edi');
+
+SELECT segment_index, tag, hl_id, parent_hl_id, level_code, depth, hl_path, level_path
+FROM x12.hl_tree('x12_asn');
+```
+
+### `x12.parties(rel)`
+
+Extracts universal `N1` party and address blocks (`N1` + contiguous
+`N2`/`N3`/`N4`/`PER`/`REF`) across 810, 850, 855, 856, 820, 832, 204, 210, and
+214 transactions. Stops each `N1` block as soon as a non-`N1`-child segment
+appears so detail-level segments are never misattributed to header parties, and
+supports both `N3*line1*line2` and two-segment `N3*line1` / `N3*line2` layouts.
+
+Columns: `filename`, `interchange_index`, `group_index`, `transaction_index`,
+`transaction_type`, `transaction_control`, `party_loop`, `segment_index`,
+`role_code`, `name`, `id_qualifier`, `party_id`, `additional_name`, `address_1`,
+`address_2`, `city`, `state`, `postal_code`, `country`, `contact_function`,
+`contact_name`.
+
+### `x12.entities(rel)`
+
+Extracts universal `NM1` healthcare and insurance entity blocks (`NM1` +
+contiguous `N2`/`N3`/`N4`/`PER`/`REF`/`DMG`/`PRV`) across 837, 835, 270/271,
+and 276/277 transactions.
+
+Columns: `filename`, `interchange_index`, `group_index`, `transaction_index`,
+`transaction_type`, `transaction_control`, `entity_loop`, `segment_index`,
+`role_code`, `entity_type`, `last_or_org_name`, `first_name`, `middle_name`,
+`name_prefix`, `name_suffix`, `id_qualifier`, `entity_id`, `address_1`,
+`address_2`, `city`, `state`, `postal_code`, `country`.
+
+```sql
+CREATE OR REPLACE VIEW x12_claims AS
+SELECT * FROM read_x12('test/fixtures/claims_837_multi.edi');
+
+SELECT interchange_index, entity_loop, role_code, entity_type,
+       last_or_org_name, first_name, id_qualifier, entity_id
+FROM x12.entities('x12_claims');
+```
+
+### `x12.refs(rel)`
+
+Extracts universal `REF` reference identification segments (`filename`,
+`interchange_index`, `group_index`, `transaction_index`, `transaction_type`,
+`transaction_control`, `segment_index`, `qualifier`, `reference_id`,
+`description`, `extra`).
+
+### `x12.dates(rel)`
+
+Extracts and decodes both `DTM` (supply chain/finance) and `DTP`
+(healthcare/insurance, supporting `D8`, `D6`, `RD8`, `RD6`, `DT`, and `TM`
+format qualifiers) into normalized date/time columns: `filename`,
+`interchange_index`, `group_index`, `transaction_index`, `transaction_type`,
+`transaction_control`, `segment_index`, `tag`, `qualifier`, `format_qualifier`,
+`raw_value`, `start_date`, `end_date`, `time_value`, `time_code`.
+
+```sql
+SELECT interchange_index, qualifier, format_qualifier, start_date, end_date
+FROM x12.dates('x12_claims');
+```

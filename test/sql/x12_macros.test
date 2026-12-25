@@ -1,0 +1,333 @@
+# name: test/sql/x12_macros.test
+# description: Opt-in embedded X12 SQL macros in the dedicated x12 schema
+# group: [sql]
+
+require x12_scanner
+
+# By default on LOAD, the dedicated `x12` macro schema is not registered.
+query I
+SELECT count(*) FROM duckdb_functions() WHERE schema_name = 'x12';
+----
+0
+
+query I
+SELECT current_setting('x12_scanner_macros')::BOOLEAN;
+----
+false
+
+statement error
+SELECT x12.dt('20260315');
+----
+Catalog Error
+
+# Opt in via PRAGMA (idempotent alongside SET x12_scanner_macros = true).
+statement ok
+PRAGMA x12_macros;
+
+statement ok
+SET x12_scanner_macros = true;
+
+query II
+SELECT count(DISTINCT function_name),
+       bool_and(description IS NOT NULL AND description <> '')
+FROM duckdb_functions()
+WHERE schema_name = 'x12';
+----
+20	true
+
+# Both schema-qualified (`x12.*`) and unqualified calls resolve, while user objects in `main` win.
+query II
+SELECT x12.dt('20260315') = DATE '2026-03-15',
+       dt('260315') = DATE '2026-03-15';
+----
+true	true
+
+statement ok
+CREATE TEMP MACRO dt(v) AS 'user:' || v;
+
+query TT
+SELECT dt('20260315'), x12.dt('20260315')::VARCHAR;
+----
+user:20260315	2026-03-15
+
+statement ok
+DROP MACRO temp.dt;
+
+# Scalar macros: elem, num, n0, nn
+query TIIII
+SELECT x12.elem(['A', '', 'C'], 1),
+       x12.elem(['A', '', 'C'], 2) IS NULL,
+       x12.elem(['A', '', 'C'], 9) IS NULL,
+       x12.elem(['A', '', 'C'], 0) IS NULL,
+       x12.elem(NULL::VARCHAR[], 1) IS NULL;
+----
+A	true	true	true	true
+
+query TTI
+SELECT x12.num(' 24.50 ')::VARCHAR,
+       x12.num('-3.125')::VARCHAR,
+       x12.num('') IS NULL AND x12.num('abc') IS NULL;
+----
+24.5000	-3.1250	true
+
+query III
+SELECT x12.n0('42'),
+       x12.n0('42.5') IS NULL,
+       x12.n0('') IS NULL;
+----
+42	true	true
+
+query TTTTII
+SELECT typeof(x12.nn('29400')),
+       x12.nn('29400')::VARCHAR,
+       x12.nn('-1500')::VARCHAR,
+       x12.nn('12345', 3)::VARCHAR,
+       x12.nn('12.5') IS NULL,
+       x12.nn('100', -1) IS NULL AND x12.nn('100', 10) IS NULL;
+----
+DECIMAL(18,2)	294.00	-15.00	12.3450	true	true
+
+# Scalar macros: dt, dt_range, tm
+query TTI
+SELECT x12.dt('20260316')::VARCHAR,
+       x12.dt('260316')::VARCHAR,
+       x12.dt('2026-3-6') IS NULL AND x12.dt('20260230') IS NULL AND x12.dt('') IS NULL;
+----
+2026-03-16	2026-03-16	true
+
+query TTTI
+SELECT x12.dt_range('20260409-20260410').start_date::VARCHAR,
+       x12.dt_range('20260409-20260410').end_date::VARCHAR,
+       x12.dt_range('260409').end_date::VARCHAR,
+       x12.dt_range('20260409-20260410-20260411') IS NULL AND x12.dt_range('bad') IS NULL;
+----
+2026-04-09	2026-04-10	2026-04-09	true
+
+query TTTTI
+SELECT x12.tm('1425')::VARCHAR,
+       x12.tm('142530')::VARCHAR,
+       x12.tm('1425305')::VARCHAR,
+       x12.tm('14253075')::VARCHAR,
+       x12.tm('2599') IS NULL AND x12.tm('12') IS NULL;
+----
+14:25:00	14:25:30	14:25:30.5	14:25:30.75	true
+
+# Scalar macros: comp, rep, pair_any, pairs, tx_key
+query TTTTII
+SELECT x12.comp('HC:99213')::VARCHAR,
+       x12.comp('HC|99213', '|')::VARCHAR,
+       x12.comp('HC:99213::25', ':', 2),
+       x12.comp('HC:99213', NULL, 1),
+       x12.comp('HC:99213::25', ':', 3) IS NULL,
+       x12.comp('HC:99213', ':', 0) IS NULL AND x12.comp('', ':') IS NULL;
+----
+[HC, 99213]	[HC, 99213]	99213	HC:99213	true	true
+
+query TTI
+SELECT x12.rep('A^B^C', '^')::VARCHAR,
+       x12.rep('A^B', NULL)::VARCHAR,
+       x12.rep('', '^') IS NULL;
+----
+[A, B, C]	[A^B]	true
+
+query TTI
+SELECT x12.pair_any(['1', '12', 'EA', '24.50', '', 'VN', '', 'UP', '012345678905'], 6, ['VN', 'UP']),
+       x12.pairs(['1', '12', 'EA', '24.50', '', 'VN', 'SKU-4410', 'UP', '012345678905', 'VN', 'LATER', 'DANGLING'], 6)::VARCHAR,
+       x12.tx_key('f.edi', 1, 2, 3).filename = 'f.edi' AND x12.tx_key(1, 2, 3).transaction_index = 3;
+----
+012345678905	{VN=SKU-4410, UP=012345678905}	true
+
+# Table macros: transactions & warnings
+statement ok
+CREATE OR REPLACE VIEW v_multi AS
+SELECT * FROM read_x12(['test/fixtures/claims_837_multi.edi', 'test/fixtures/ack_ta1.edi']);
+
+query TTII
+SELECT transaction_type, COALESCE(transaction_control, '-'), segment_count, warning_segments
+FROM x12.transactions('v_multi')
+ORDER BY filename, interchange_index;
+----
+TA1	-	1	0
+837	0001	12	0
+837	0002	12	0
+
+statement ok
+CREATE OR REPLACE VIEW v_warn AS
+SELECT * FROM read_x12(['test/fixtures/warn_855_ge_control.edi', 'test/fixtures/catalog_832_cp1252.edi'], tolerant = true);
+
+query ITI
+SELECT count(*),
+       string_agg(DISTINCT tag, ',' ORDER BY tag),
+       count_if(warning = 'X12.ENVELOPE.GE_CONTROL')
+FROM x12.warnings('v_warn');
+----
+3	GE,PID	1
+
+# Table macros: loops & README 810 invoice reconciliation (verifying post-TDS SAC is excluded from IT1 loops)
+statement ok
+CREATE OR REPLACE VIEW x12_raw AS
+SELECT * FROM read_x12('test/fixtures/invoice_810_legacy.edi', empty_as_null = true);
+
+statement ok
+CREATE OR REPLACE VIEW v_810_headers AS
+SELECT
+    filename, interchange_index, group_index, transaction_index,
+    sender_id, receiver_id, transaction_control, version,
+    any_value(x12.dt(elements[1])) FILTER (WHERE tag = 'BIG') AS invoice_date,
+    any_value(elements[2])         FILTER (WHERE tag = 'BIG') AS invoice_number,
+    any_value(x12.dt(elements[3])) FILTER (WHERE tag = 'BIG') AS po_date,
+    any_value(elements[4])         FILTER (WHERE tag = 'BIG') AS po_number,
+    any_value(x12.nn(elements[1])) FILTER (WHERE tag = 'TDS') AS invoice_total,
+    any_value(x12.n0(elements[1])) FILTER (WHERE tag = 'CTT') AS reported_line_count
+FROM x12_raw
+WHERE transaction_type = '810' AND transaction_index IS NOT NULL
+GROUP BY ALL;
+
+statement ok
+CREATE OR REPLACE VIEW v_810_lines AS
+SELECT
+    filename, interchange_index, group_index, transaction_index, transaction_control,
+    loop_index AS line_loop,
+    any_value(elements[1])                                         FILTER (WHERE tag = 'IT1') AS line_id,
+    any_value(x12.num(elements[2]))                                FILTER (WHERE tag = 'IT1') AS qty_invoiced,
+    any_value(x12.num(elements[4]))                                FILTER (WHERE tag = 'IT1') AS unit_price,
+    any_value(x12_pair(elements, 6, 'VN'))                         FILTER (WHERE tag = 'IT1') AS vendor_sku,
+    any_value(x12.pair_any(elements, 6, ['UP', 'EN', 'SK', 'BP'])) FILTER (WHERE tag = 'IT1') AS item_code,
+    string_agg(elements[5], ' ' ORDER BY segment_index)            FILTER (WHERE tag = 'PID') AS description
+FROM x12.loops('x12_raw', 'IT1')
+WHERE transaction_type = '810'
+GROUP BY filename, interchange_index, group_index, transaction_index, transaction_control, line_loop;
+
+statement ok
+CREATE OR REPLACE VIEW v_810_charges AS
+SELECT
+    filename, interchange_index, group_index, transaction_index,
+    CASE elements[1] WHEN 'A' THEN -x12.nn(elements[5]) ELSE x12.nn(elements[5]) END AS signed_amount
+FROM x12_raw
+WHERE transaction_type = '810' AND tag = 'SAC';
+
+query TTTII
+SELECT
+    h.invoice_number,
+    h.invoice_total::VARCHAR,
+    ROUND(l.lines_subtotal + c.net_charges - h.invoice_total, 2)::VARCHAR AS variance,
+    h.reported_line_count,
+    l.actual_lines
+FROM v_810_headers h
+JOIN (SELECT filename, interchange_index, group_index, transaction_index,
+             COUNT(*) AS actual_lines, SUM(qty_invoiced * unit_price) AS lines_subtotal
+      FROM v_810_lines GROUP BY ALL) l
+  USING (filename, interchange_index, group_index, transaction_index)
+JOIN (SELECT filename, interchange_index, group_index, transaction_index,
+             SUM(signed_amount) AS net_charges
+      FROM v_810_charges GROUP BY ALL) c
+  USING (filename, interchange_index, group_index, transaction_index);
+----
+INV-31088	693.00	0.00	2	2
+
+# Table macros: hl_tree (856 ASN + malformed cycle/duplicate resilience on x12_parse without filename)
+statement ok
+CREATE OR REPLACE VIEW v_856 AS
+SELECT * FROM read_x12('samples/ship_notice_856.edi', empty_as_null = true);
+
+query TTTITT
+SELECT tag, hl_id, level_code, depth, hl_path::VARCHAR, level_path::VARCHAR
+FROM x12.hl_tree('v_856')
+WHERE tag IN ('N1', 'PRF', 'MAN', 'SN1')
+ORDER BY segment_index;
+----
+N1	1	S	1	[1]	[S]
+PRF	2	O	2	[1, 2]	[S, O]
+MAN	3	P	3	[1, 2, 3]	[S, O, P]
+SN1	4	I	4	[1, 2, 3, 4]	[S, O, P, I]
+
+statement ok
+CREATE OR REPLACE VIEW v_hl_cycle AS
+SELECT s.*
+FROM unnest(x12_parse(
+    'ISA*00*          *00*          *ZZ*APEX_SUPPLY    *ZZ*NORTHSTAR_RET  *260316*1015*U*00401*000004203*0*P*:~' ||
+    'GS*SH*APEX_SUPPLY*NORTHSTAR_RET*20260316*1015*16*X*004010~' ||
+    'ST*856*0001~' ||
+    'HL*1*2*S~' ||
+    'HL*2*1*O~' ||
+    'SE*4*0001~' ||
+    'GE*1*16~' ||
+    'IEA*1*000004203~'
+)) AS u(s);
+
+query I
+SELECT count(*) FROM x12.hl_tree('v_hl_cycle');
+----
+2
+
+# Table macros: parties, entities, refs, dates (including x12_parse views without filename and non-N1 isolation)
+statement ok
+CREATE OR REPLACE VIEW v_party_isolation AS
+SELECT s.*
+FROM unnest(x12_parse(
+    'ISA*00*          *00*          *ZZ*NORTHSTAR_RET  *ZZ*APEX_SUPPLY    *260315*0930*U*00401*000004200*0*P*:~' ||
+    'GS*PO*NORTHSTAR_RET*APEX_SUPPLY*20260315*0930*13*X*004010~' ||
+    'ST*850*0001~' ||
+    'BEG*00*SA*PO-90412**20260315~' ||
+    'REF*DP*DEPT-42*TOOLS~' ||
+    'DTM*002*20260320*0830*ET~' ||
+    'N1*BY*NORTHSTAR RETAIL*91*NS-401~' ||
+    'N3*400 COMMERCE WAY~' ||
+    'N3*SUITE 200~' ||
+    'N4*SEATTLE*WA*98101*US~' ||
+    'PO1*1*12*EA*24.50**VP*SKU-4410~' ||
+    'N4*TACOMA*WA*98402*US~' ||
+    'SE*11*0001~' ||
+    'GE*1*13~' ||
+    'IEA*1*000004200~'
+)) AS u(s);
+
+query ITTTTT
+SELECT party_loop, role_code, address_1, address_2, city, state
+FROM x12.parties('v_party_isolation');
+----
+1	BY	400 COMMERCE WAY	SUITE 200	SEATTLE	WA
+
+query TTT
+SELECT qualifier, reference_id, description
+FROM x12.refs('v_party_isolation');
+----
+DP	DEPT-42	TOOLS
+
+query TTTT
+SELECT tag, qualifier, start_date::VARCHAR, time_value::VARCHAR
+FROM x12.dates('v_party_isolation');
+----
+DTM	002	2026-03-20	08:30:00
+
+statement ok
+CREATE OR REPLACE VIEW v_837 AS
+SELECT * FROM read_x12('test/fixtures/claims_837_multi.edi');
+
+query ITTTT
+SELECT entity_loop, role_code, last_or_org_name, COALESCE(first_name, '-'), entity_id
+FROM x12.entities('v_837')
+WHERE interchange_index = 1
+ORDER BY entity_loop;
+----
+1	85	SUMMIT FAMILY CLINIC	-	1987654321
+2	IL	SMITH	ALICE	MBR10042
+3	QC	SMITH	ALICE	PAT20084
+
+query TTTT
+SELECT qualifier, format_qualifier, start_date::VARCHAR, end_date::VARCHAR
+FROM x12.dates('v_837')
+WHERE interchange_index = 1
+ORDER BY segment_index;
+----
+434	RD8	2026-04-09	2026-04-10
+472	D8	2026-04-09	2026-04-09
+
+# Disabling removes `system.x12` from `search_path` so unqualified names are no longer bound.
+statement ok
+SET x12_scanner_macros = false;
+
+statement error
+SELECT dt('20260315');
+----
+Catalog Error

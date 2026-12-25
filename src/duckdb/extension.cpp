@@ -10,6 +10,7 @@ void X12ScannerExtension::Load(ExtensionLoader &loader)
 {
     duckdb_x12::register_read_x12(loader);
     duckdb_x12::register_scalars(loader);
+    duckdb_x12::register_macros(loader);
 }
 
 std::string X12ScannerExtension::Name() { return "x12_scanner"; }

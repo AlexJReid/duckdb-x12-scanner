@@ -127,24 +127,34 @@ The default size limit is 64 MiB per transaction or segment. Set the named
 `VARCHAR` or `BLOB` and uses the default limit, with `tolerant` and
 `empty_as_null` as its second and third positional arguments.
 
+`x12_scanner` also ships an opt-in library of SQL macros in the `x12` schema for
+X12 dates, times, implied decimals, composites, loop and `HL` reconstruction,
+and universal segments (`N1`, `NM1`, `REF`, `DTM`/`DTP`). Enable them per
+session with `PRAGMA x12_macros;` (or on load with `x12_scanner_macros = true`);
+see [MACROS.md](MACROS.md) for the full reference.
+
 ## Example views and queries
 
-These examples use the `x12_*` functions to build views over common transaction sets.
+These examples enable the built-in `x12` helper macros ([MACROS.md](MACROS.md))
+to build views over common transaction sets.
 
 > The examples were drafted with generative AI.
 
 A few conventions make SQL on top of flat segments much cleaner:
 
-- **Empty elements**: pass `empty_as_null = true` to `read_x12` (or `x12_parse(content, tolerant, true)`) so empty `**` elements come back as `NULL` instead of `''`.
+- **Opt-in helper macros**: run `PRAGMA x12_macros;` (or `SET x12_scanner_macros = true;`) to register `x12.dt`, `x12.nn`, `x12.num`, `x12.comp`, `x12.pair_any`, `x12.loops`, `x12.hl_tree`, `x12.parties`, `x12.entities`, and more in the `x12` schema without writing to your database file.
+- **Empty elements**: pass `empty_as_null = true` to `read_x12` (or `x12_parse(content, tolerant, true)`), or use `x12.elem(elements, idx)` so empty `**` elements come back as `NULL` instead of `''`.
 - **Transaction key**: `(filename, interchange_index, group_index, transaction_index)` uniquely identifies a transaction across files, interchanges, and groups.
-- **Reconstructing loops**: assign a loop ID with a running `SUM(...) OVER (PARTITION BY <tx_key> ORDER BY segment_index)`.
-- **Qualifier/value pairs**: segments like `IT1`, `PO1`, and `LIN` carry pairs whose order varies by trading partner; use the built-in `x12_pair(elements, start_idx, qualifier)` instead of hardcoding positions.
+- **Reconstructing loops**: use `x12.loops('x12_raw', 'IT1')` for flat repeating loops and `x12.hl_tree('x12_asn')` for `HL` hierarchies.
+- **Qualifier/value pairs**: segments like `IT1`, `PO1`, and `LIN` carry pairs whose order varies by trading partner; use `x12_pair(elements, start_idx, qualifier)` or `x12.pair_any(elements, start_idx, ['UP', 'EN', ...])` instead of hardcoding positions.
 
 ### Staging view
 
-Create this view before running the invoice and party examples.
+Enable the `x12` macros and create this view before running the invoice and party examples.
 
 ```sql
+PRAGMA x12_macros;
+
 -- Point downstream views at read_x12(...) or a read_blob(...) glob.
 CREATE OR REPLACE VIEW x12_raw AS
 SELECT * FROM read_x12('test/fixtures/invoice_810_legacy.edi', empty_as_null = true);
@@ -152,11 +162,11 @@ SELECT * FROM read_x12('test/fixtures/invoice_810_legacy.edi', empty_as_null = t
 
 ### 810 Invoice
 
-`TDS01` and `SAC05` are implied-2-decimal (`N2`) integers (`47740` is `477.40`).
+`TDS01` and `SAC05` are implied-2-decimal (`N2`) integers (`47740` is `477.40`), decoded as exact `DECIMAL(18, 2)` values with `x12.nn(...)`.
 
 ```sql
 -- One row per invoice (BIG, ITD, N1, TDS, CTT).
--- Ensure you've run CREATE OR REPLACE VIEW x12_raw first
+-- Ensure you've run PRAGMA x12_macros and CREATE OR REPLACE VIEW x12_raw first.
 CREATE OR REPLACE VIEW v_810_headers AS
 SELECT
     filename,
@@ -167,61 +177,40 @@ SELECT
     receiver_id,
     transaction_control,
     version,
-    any_value(TRY_STRPTIME(elements[1], '%Y%m%d')::DATE)     FILTER (WHERE tag = 'BIG') AS invoice_date,
-    any_value(elements[2])                                   FILTER (WHERE tag = 'BIG') AS invoice_number,
-    any_value(TRY_STRPTIME(elements[3], '%Y%m%d')::DATE)     FILTER (WHERE tag = 'BIG') AS po_date,
-    any_value(elements[4])                                   FILTER (WHERE tag = 'BIG') AS po_number,
-    any_value(elements[7])                                   FILTER (WHERE tag = 'BIG') AS transaction_code,
-    any_value(elements[12])                                  FILTER (WHERE tag = 'ITD') AS payment_terms,
-    any_value(elements[2])                                   FILTER (WHERE tag = 'N1' AND elements[1] IN ('BT', 'BS', 'BY')) AS buyer_name,
-    any_value(elements[4])                                   FILTER (WHERE tag = 'N1' AND elements[1] IN ('BT', 'BS', 'BY')) AS buyer_id,
-    any_value(elements[2])                                   FILTER (WHERE tag = 'N1' AND elements[1] IN ('SE', 'RI', 'VN')) AS seller_name,
-    any_value(TRY_CAST(elements[1] AS DECIMAL(18, 2)) / 100) FILTER (WHERE tag = 'TDS') AS invoice_total,
-    any_value(TRY_CAST(elements[1] AS BIGINT))               FILTER (WHERE tag = 'CTT') AS reported_line_count
+    any_value(x12.dt(elements[1])) FILTER (WHERE tag = 'BIG') AS invoice_date,
+    any_value(elements[2])         FILTER (WHERE tag = 'BIG') AS invoice_number,
+    any_value(x12.dt(elements[3])) FILTER (WHERE tag = 'BIG') AS po_date,
+    any_value(elements[4])         FILTER (WHERE tag = 'BIG') AS po_number,
+    any_value(elements[7])         FILTER (WHERE tag = 'BIG') AS transaction_code,
+    any_value(elements[12])        FILTER (WHERE tag = 'ITD') AS payment_terms,
+    any_value(elements[2])         FILTER (WHERE tag = 'N1' AND elements[1] IN ('BT', 'BS', 'BY')) AS buyer_name,
+    any_value(elements[4])         FILTER (WHERE tag = 'N1' AND elements[1] IN ('BT', 'BS', 'BY')) AS buyer_id,
+    any_value(elements[2])         FILTER (WHERE tag = 'N1' AND elements[1] IN ('SE', 'RI', 'VN')) AS seller_name,
+    any_value(x12.nn(elements[1])) FILTER (WHERE tag = 'TDS') AS invoice_total,
+    any_value(x12.n0(elements[1])) FILTER (WHERE tag = 'CTT') AS reported_line_count
 FROM x12_raw
 WHERE transaction_type = '810'
   AND transaction_index IS NOT NULL
 GROUP BY ALL;
 
--- One row per line item (IT1 + trailing PID descriptions).
+-- One row per line item (IT1 + trailing PID descriptions, stopping before TDS/CTT/SE).
 CREATE OR REPLACE VIEW v_810_lines AS
-WITH scoped AS (
-    SELECT
-        *,
-        SUM(CASE WHEN tag = 'IT1' THEN 1 ELSE 0 END) OVER (
-            PARTITION BY filename, interchange_index, group_index, transaction_index
-            ORDER BY segment_index
-        ) AS line_loop,
-        SUM(CASE WHEN tag IN ('TDS', 'CTT', 'SE') THEN 1 ELSE 0 END) OVER (
-            PARTITION BY filename, interchange_index, group_index, transaction_index
-            ORDER BY segment_index
-        ) AS in_summary
-    FROM x12_raw
-    WHERE transaction_type = '810'
-      AND transaction_index IS NOT NULL
-)
 SELECT
     filename,
     interchange_index,
     group_index,
     transaction_index,
     transaction_control,
-    line_loop,
-    any_value(elements[1])                            FILTER (WHERE tag = 'IT1') AS line_id,
-    any_value(TRY_CAST(elements[2] AS DECIMAL(18,4))) FILTER (WHERE tag = 'IT1') AS qty_invoiced,
-    any_value(elements[3])                            FILTER (WHERE tag = 'IT1') AS uom,
-    any_value(TRY_CAST(elements[4] AS DECIMAL(18,4))) FILTER (WHERE tag = 'IT1') AS unit_price,
-    any_value(x12_pair(elements, 6, 'VN'))            FILTER (WHERE tag = 'IT1') AS vendor_sku,
-    any_value(COALESCE(
-        x12_pair(elements, 6, 'UP'),
-        x12_pair(elements, 6, 'EN'),
-        x12_pair(elements, 6, 'SK'),
-        x12_pair(elements, 6, 'BP')
-    ))                                                FILTER (WHERE tag = 'IT1') AS item_code,
-    string_agg(elements[5], ' ' ORDER BY segment_index) FILTER (WHERE tag = 'PID') AS description
-FROM scoped
-WHERE line_loop > 0
-  AND in_summary = 0
+    loop_index AS line_loop,
+    any_value(elements[1])                                           FILTER (WHERE tag = 'IT1') AS line_id,
+    any_value(x12.num(elements[2]))                                  FILTER (WHERE tag = 'IT1') AS qty_invoiced,
+    any_value(elements[3])                                           FILTER (WHERE tag = 'IT1') AS uom,
+    any_value(x12.num(elements[4]))                                  FILTER (WHERE tag = 'IT1') AS unit_price,
+    any_value(x12_pair(elements, 6, 'VN'))                           FILTER (WHERE tag = 'IT1') AS vendor_sku,
+    any_value(x12.pair_any(elements, 6, ['UP', 'EN', 'SK', 'BP']))   FILTER (WHERE tag = 'IT1') AS item_code,
+    string_agg(elements[5], ' ' ORDER BY segment_index)              FILTER (WHERE tag = 'PID') AS description
+FROM x12.loops('x12_raw', 'IT1')
+WHERE transaction_type = '810'
 GROUP BY filename, interchange_index, group_index, transaction_index, transaction_control, line_loop;
 
 -- Charges and allowances (SAC): 'C' = charge, 'A' = allowance.
@@ -236,8 +225,8 @@ SELECT
     elements[1] AS indicator,
     elements[2] AS service_code,
     CASE elements[1]
-        WHEN 'A' THEN -TRY_CAST(elements[5] AS DECIMAL(18, 2)) / 100
-        ELSE           TRY_CAST(elements[5] AS DECIMAL(18, 2)) / 100
+        WHEN 'A' THEN -x12.nn(elements[5])
+        ELSE           x12.nn(elements[5])
     END AS signed_amount,
     elements[15] AS description
 FROM x12_raw
@@ -276,101 +265,59 @@ LEFT JOIN charge_totals c USING (filename, interchange_index, group_index, trans
 ### Reusable patterns for other sets
 
 ```sql
--- Parties and addresses (N1/N2/N3/N4) across 810, 850, 855, 856, 832, etc.
+-- Parties and addresses (N1/N2/N3/N4/PER) across 810, 850, 855, 856, 832, etc.
 CREATE OR REPLACE VIEW v_x12_parties AS
-WITH n1_loops AS (
-    SELECT
-        *,
-        SUM(CASE WHEN tag = 'N1' THEN 1 ELSE 0 END) OVER (
-            PARTITION BY filename, interchange_index, group_index, transaction_index
-            ORDER BY segment_index
-        ) AS party_loop
-    FROM x12_raw
-    WHERE transaction_index IS NOT NULL
-      AND tag IN ('N1', 'N2', 'N3', 'N4')
-)
-SELECT
-    filename,
-    interchange_index,
-    group_index,
-    transaction_index,
-    transaction_type,
-    transaction_control,
-    any_value(elements[1]) FILTER (WHERE tag = 'N1') AS role_code,
-    any_value(elements[2]) FILTER (WHERE tag = 'N1') AS name,
-    any_value(elements[3]) FILTER (WHERE tag = 'N1') AS id_qualifier,
-    any_value(elements[4]) FILTER (WHERE tag = 'N1') AS party_id,
-    any_value(elements[1]) FILTER (WHERE tag = 'N3') AS address_1,
-    any_value(elements[2]) FILTER (WHERE tag = 'N3') AS address_2,
-    any_value(elements[1]) FILTER (WHERE tag = 'N4') AS city,
-    any_value(elements[2]) FILTER (WHERE tag = 'N4') AS state,
-    any_value(elements[3]) FILTER (WHERE tag = 'N4') AS postal_code,
-    any_value(elements[4]) FILTER (WHERE tag = 'N4') AS country
-FROM n1_loops
-WHERE party_loop > 0
-GROUP BY filename, interchange_index, group_index, transaction_index, transaction_type, transaction_control, party_loop;
+SELECT * FROM x12.parties('x12_raw');
 
 -- 855 PO acknowledgement line status (BAK + PO1/ACK loop).
-WITH po_loops AS (
-    SELECT
-        *,
-        any_value(elements[3]) FILTER (WHERE tag = 'BAK') OVER (
-            PARTITION BY filename, interchange_index, group_index, transaction_index
-        ) AS po_number,
-        SUM(CASE WHEN tag = 'PO1' THEN 1 ELSE 0 END) OVER (
-            PARTITION BY filename, interchange_index, group_index, transaction_index
-            ORDER BY segment_index
-        ) AS line_loop
-    FROM read_x12('test/fixtures/order_ack_855.edi', empty_as_null = true)
-    WHERE transaction_type = '855'
-      AND tag IN ('BAK', 'PO1', 'ACK')
-)
-SELECT
-    po_number,
-    any_value(elements[1]) FILTER (WHERE tag = 'PO1') AS line_id,
-    any_value(TRY_CAST(elements[2] AS DECIMAL(18,4))) FILTER (WHERE tag = 'PO1') AS qty_ordered,
-    any_value(elements[1]) FILTER (WHERE tag = 'ACK') AS ack_status, -- IA=accepted, IB=backorder, IR=rejected
-    any_value(TRY_CAST(elements[2] AS DECIMAL(18,4))) FILTER (WHERE tag = 'ACK') AS qty_acked,
-    any_value(TRY_STRPTIME(elements[5], '%Y%m%d')::DATE) FILTER (WHERE tag = 'ACK') AS est_ship_date
-FROM po_loops
-WHERE line_loop > 0
-GROUP BY filename, interchange_index, group_index, transaction_index, po_number, line_loop;
+CREATE OR REPLACE VIEW x12_855 AS
+SELECT * FROM read_x12('test/fixtures/order_ack_855.edi', empty_as_null = true);
 
--- 856 ASN hierarchy (HL01 node ID, HL02 parent ID, HL03 level: S/O/P/I).
+SELECT
+    (SELECT elements[3] FROM x12_855 b
+     WHERE b.tag = 'BAK'
+       AND x12.tx_key(b.filename, b.interchange_index, b.group_index, b.transaction_index)
+         = x12.tx_key(l.filename, l.interchange_index, l.group_index, l.transaction_index)
+     LIMIT 1) AS po_number,
+    any_value(elements[1])          FILTER (WHERE tag = 'PO1') AS line_id,
+    any_value(x12.num(elements[2])) FILTER (WHERE tag = 'PO1') AS qty_ordered,
+    any_value(elements[1])          FILTER (WHERE tag = 'ACK') AS ack_status, -- IA=accepted, IB=backorder, IR=rejected
+    any_value(x12.num(elements[2])) FILTER (WHERE tag = 'ACK') AS qty_acked,
+    any_value(x12.dt(elements[5]))  FILTER (WHERE tag = 'ACK') AS est_ship_date
+FROM x12.loops('x12_855', 'PO1') l
+WHERE transaction_type = '855'
+GROUP BY filename, interchange_index, group_index, transaction_index, loop_index
+ORDER BY loop_index;
+
+-- 856 ASN hierarchy (HL01 node ID, HL02 parent ID, HL03 level: S/O/P/I, plus hl_path and level_path).
+CREATE OR REPLACE VIEW x12_856 AS
+SELECT * FROM read_x12('samples/ship_notice_856.edi', empty_as_null = true);
+
 CREATE OR REPLACE VIEW v_856_hierarchy AS
-WITH hl_loops AS (
-    SELECT
-        *,
-        SUM(CASE WHEN tag = 'HL' THEN 1 ELSE 0 END) OVER (
-            PARTITION BY filename, interchange_index, group_index, transaction_index
-            ORDER BY segment_index
-        ) AS hl_loop
-    FROM read_x12('samples/ship_notice_856.edi', empty_as_null = true)
-    WHERE transaction_type = '856'
-      AND transaction_index IS NOT NULL
-)
 SELECT
     filename, interchange_index, group_index, transaction_index,
-    any_value(elements[1]) FILTER (WHERE tag = 'HL')  AS hl_id,
-    any_value(elements[2]) FILTER (WHERE tag = 'HL')  AS parent_hl_id,
-    any_value(elements[3]) FILTER (WHERE tag = 'HL')  AS level_code,
-    any_value(elements[1]) FILTER (WHERE tag = 'PRF') AS po_number,
-    any_value(elements[2]) FILTER (WHERE tag = 'MAN' AND elements[1] = 'GM') AS sscc_18,
+    hl_id, parent_hl_id, level_code, depth, hl_path, level_path,
+    any_value(elements[1])                 FILTER (WHERE tag = 'PRF') AS po_number,
+    any_value(elements[2])                 FILTER (WHERE tag = 'MAN' AND elements[1] = 'GM') AS sscc_18,
     any_value(x12_pair(elements, 2, 'UP')) FILTER (WHERE tag = 'LIN') AS upc,
-    any_value(TRY_CAST(elements[2] AS DECIMAL(18,4))) FILTER (WHERE tag = 'SN1') AS qty_shipped
-FROM hl_loops
-WHERE hl_loop > 0
-GROUP BY filename, interchange_index, group_index, transaction_index, hl_loop;
+    any_value(x12.num(elements[2]))        FILTER (WHERE tag = 'SN1') AS qty_shipped
+FROM x12.hl_tree('x12_856')
+WHERE transaction_type = '856'
+GROUP BY ALL;
 
--- Split composite elements with the file's own component_separator.
-SELECT string_split(elements[1], component_separator) AS sub_elements
+-- Split composite elements or extract a 1-based sub-element with component_separator.
+SELECT
+    x12.comp(elements[1], component_separator)    AS sub_elements,
+    x12.comp(elements[1], component_separator, 2) AS procedure_code
 FROM read_x12('test/fixtures/claims_837_multi.edi')
 WHERE tag = 'SV1';
 
 -- Audit envelope/encoding warnings in tolerant mode.
-SELECT filename, sender_id, transaction_type, segment_index, tag, warnings
-FROM read_x12('test/fixtures/warn_855_ge_control.edi', tolerant = true)
-WHERE len(warnings) > 0;
+CREATE OR REPLACE VIEW x12_warn AS
+SELECT * FROM read_x12('test/fixtures/warn_855_ge_control.edi', tolerant = true);
+
+SELECT filename, sender_id, transaction_type, segment_index, tag, warning
+FROM x12.warnings('x12_warn');
 
 -- Export an X12 file as newline-delimited JSON (.ndjson).
 COPY (SELECT * FROM read_x12('samples/orders.edi'))
