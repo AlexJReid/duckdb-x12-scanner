@@ -2,6 +2,7 @@
 #include "compat.hpp"
 #include "embedded_sql.hpp"
 #include "functions.hpp"
+#include "tables.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_search_path.hpp"
@@ -373,6 +374,7 @@ void register_sql_chunks(ClientContext &context, const SqlChunk *chunks, std::si
         system_catalog.CreateFunction(context, *info);
     }
 
+    register_table_helpers(context);
     add_x12_to_search_path(context);
 #else
     (void)context;
@@ -396,7 +398,7 @@ void register_macros(ExtensionLoader &loader)
 
     config.AddExtensionOption(
         option_name,
-        "Register X12 helper SQL macros in the dedicated x12 schema and add it to search_path",
+        "Register X12 SQL helpers in the dedicated x12 schema and add it to search_path",
         LogicalType::BOOLEAN, Value::BOOLEAN(false), on_set_macros_option);
 
     PragmaFunctionSet pragmas("x12_macros");
@@ -404,7 +406,7 @@ void register_macros(ExtensionLoader &loader)
     CreatePragmaFunctionInfo pragma_info(std::move(pragmas));
     FunctionDescription desc;
     desc.description =
-        "Register X12 helper SQL macros in the dedicated x12 schema and add it to search_path";
+        "Register X12 SQL helpers in the dedicated x12 schema and add it to search_path";
     desc.examples = {"PRAGMA x12_macros;"};
     desc.categories = {"x12"};
     pragma_info.descriptions.push_back(std::move(desc));
@@ -412,6 +414,7 @@ void register_macros(ExtensionLoader &loader)
 
     if (enable_on_load) {
         register_sql_chunks(loader, embedded_sql::kSqlChunks, embedded_sql::kSqlChunkCount);
+        register_table_helpers(loader);
     }
 #else
     (void)loader;

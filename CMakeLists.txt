@@ -33,8 +33,7 @@ set(X12_READER_SOURCES src/x12/reader.cpp src/x12/text.cpp)
 
 if(COMMAND build_loadable_extension)
     set(X12_SQL_FILES
-        "${CMAKE_CURRENT_SOURCE_DIR}/sql/scalars.sql"
-        "${CMAKE_CURRENT_SOURCE_DIR}/sql/tables.sql")
+        "${CMAKE_CURRENT_SOURCE_DIR}/sql/scalars.sql")
     string(REPLACE ";" "|" X12_SQL_FILES_PIPE "${X12_SQL_FILES}")
     set(X12_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
     set(X12_EMBEDDED_SQL_HEADER "${X12_GEN_DIR}/embedded_sql.hpp")
@@ -55,6 +54,7 @@ if(COMMAND build_loadable_extension)
         src/duckdb/read_x12.cpp
         src/duckdb/scalars.cpp
         src/duckdb/macros.cpp
+        src/duckdb/tables.cpp
         "${X12_EMBEDDED_SQL_HEADER}"
         ${X12_READER_SOURCES})
     build_static_extension(x12_scanner ${X12_EXTENSION_SOURCES})

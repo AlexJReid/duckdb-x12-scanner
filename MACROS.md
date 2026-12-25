@@ -1,16 +1,17 @@
-# X12 SQL Macros
+# X12 SQL Helpers
 
-`x12_scanner` embeds a library of generic X12 scalar and table SQL macros
-([`sql/scalars.sql`](sql/scalars.sql), [`sql/tables.sql`](sql/tables.sql)) for
-decoding X12 data elements, reconstructing loops and `HL` hierarchies, and
-extracting universal X12 segments (`N1`, `NM1`, `REF`, `DTM`/`DTP`).
+`x12_scanner` includes [scalar SQL macros](sql/scalars.sql) for decoding
+individual X12 elements and table functions taking subqueries for summarizing
+transactions, reconstructing loops and `HL` hierarchies, and extracting common
+segments (`N1`, `NM1`, `REF`, `DTM`/`DTP`).
 
-Because these are pure DuckDB SQL macros, DuckDB inlines them during query
-planning so filter and column projection pushdown into `read_x12` still apply.
+Both the scalar macros and table functions expand into native DuckDB query
+plans during binding, so column projection pushdown, filter pushdown, parallel
+execution, and out-of-core spilling apply automatically.
 
 ## Opting in
 
-Macro registration is **opt-in**. Loading `x12_scanner` registers only
+Helper registration is **opt-in**. Loading `x12_scanner` registers only
 `read_x12`, `x12_parse`, `x12_pair`, the `x12_scanner_macros` setting, and
 `PRAGMA x12_macros` by default.
 
@@ -23,34 +24,23 @@ PRAGMA x12_macros;
 SET x12_scanner_macros = true;
 ```
 
-### Enable automatically on `LOAD`
-
-Pass `x12_scanner_macros = true` in your DuckDB `DBConfig` (Python `config=`,
-C API `duckdb_set_config`, etc.) before loading the extension, or use `-cmd` /
-`~/.duckdbrc` in the CLI:
+### Enable at CLI startup
 
 ```sh
 duckdb -cmd "LOAD x12_scanner; PRAGMA x12_macros;"
 ```
 
-```python
-import duckdb
-
-con = duckdb.connect(config={"x12_scanner_macros": "true"})
-con.sql("LOAD x12_scanner")
-```
-
 ### Scoping and catalogue guarantees
 
-- Macros register as temporary internal entries in the `system.x12` schema, so
+- Helpers register as temporary internal entries in the `system.x12` schema, so
   they work on `-readonly` databases and leave `.duckdb` files untouched.
-- Enabling macros appends `system.x12` after `main` on `search_path`. Both
-  schema-qualified calls (`x12.dt(...)`, `FROM x12.parties('x12_raw')`) and
-  unqualified calls (`dt(...)`, `FROM parties('x12_raw')`) work, while user
+- Enabling the helpers appends `system.x12` after `main` on `search_path`. Both
+  schema-qualified calls (`x12.dt(...)`, `FROM x12.parties((SELECT * FROM x12_raw))`) and
+  unqualified calls (`dt(...)`, `FROM parties((SELECT * FROM x12_raw))`) work, while user
   tables, views, and macros in `main` or `temp` always take precedence.
 - Run `SET x12_scanner_macros = false;` to remove `system.x12` from the current
   session's `search_path`.
-- Inspect all registered macros and their descriptions with:
+- Inspect all registered helpers and their descriptions with:
 
   ```sql
   SELECT function_name, function_type, parameters, description
@@ -99,11 +89,11 @@ SELECT
 
 ---
 
-## Table macros
+## Table functions
 
-Every table macro takes `rel` — the name of a table, temporary table, or view
-over segment rows from `read_x12(...)`, `unnest(x12_parse(...))` (with or
-without a `filename` column), or an exported Parquet file.
+Every table function takes a subquery over segment rows. The subquery can read
+from `read_x12(...)`, `unnest(x12_parse(...))` (with or without a `filename`
+column), a table, a view, or an exported Parquet file.
 
 ### `x12.transactions(rel)`
 
@@ -115,11 +105,8 @@ One row per `ST`..`SE` transaction (plus standalone `TA1` acknowledgements):
 `end_segment_index`, `segment_count`, `byte_offset`, and `warning_segments`.
 
 ```sql
-CREATE OR REPLACE VIEW x12_batch AS
-SELECT * FROM read_x12(['samples/*.edi', 'test/fixtures/ack_ta1.edi']);
-
 SELECT filename, sender_id, transaction_type, version, segment_count
-FROM x12.transactions('x12_batch');
+FROM x12.transactions((SELECT * FROM read_x12(['samples/*.edi', 'test/fixtures/ack_ta1.edi'])));
 ```
 
 ### `x12.warnings(rel)`
@@ -131,13 +118,11 @@ context (`filename`, `interchange_index`, `group_index`, `transaction_index`,
 `tag`, `warning`).
 
 ```sql
-CREATE OR REPLACE VIEW x12_tolerant AS
-SELECT * FROM read_x12('test/fixtures/warn_855_ge_control.edi', tolerant = true);
-
-SELECT filename, segment_index, tag, warning FROM x12.warnings('x12_tolerant');
+SELECT filename, segment_index, tag, warning
+FROM x12.warnings((SELECT * FROM read_x12('test/fixtures/warn_855_ge_control.edi', tolerant = true)));
 ```
 
-### `x12.loops(rel, start_tag, stop_tags := ['CTT', 'TDS', 'SE'])`
+### `x12.loops(rel, start_tag, stop_tags => ['CTT', 'TDS', 'SE'])`
 
 Reconstructs flat repeating loops (`PO1`, `IT1`, `LIN`, `LX`, `CLP`, `ENT`,
 etc.). Preserves all columns of `rel` and appends a 1-based `loop_index` per
@@ -145,9 +130,6 @@ transaction, excluding header segments before the first `start_tag` and
 summary/trailer segments from `stop_tags` onward.
 
 ```sql
-CREATE OR REPLACE VIEW x12_orders AS
-SELECT * FROM read_x12('samples/orders.edi');
-
 SELECT
     transaction_control,
     loop_index,
@@ -155,7 +137,7 @@ SELECT
     any_value(x12.num(elements[2]))                          FILTER (WHERE tag = 'PO1') AS qty,
     any_value(x12.num(elements[4]))                          FILTER (WHERE tag = 'PO1') AS unit_price,
     string_agg(x12.elem(elements, 5), ' ' ORDER BY segment_index) FILTER (WHERE tag = 'PID') AS description
-FROM x12.loops('x12_orders', 'PO1')
+FROM x12.loops((SELECT * FROM read_x12('samples/orders.edi')), 'PO1')
 GROUP BY transaction_control, loop_index
 ORDER BY loop_index;
 ```
@@ -170,11 +152,8 @@ the `HL` region and appends `hl_loop`, `hl_id`, `parent_hl_id`, `level_code`,
 with cycle and duplicate-ID protection.
 
 ```sql
-CREATE OR REPLACE VIEW x12_asn AS
-SELECT * FROM read_x12('samples/ship_notice_856.edi');
-
 SELECT segment_index, tag, hl_id, parent_hl_id, level_code, depth, hl_path, level_path
-FROM x12.hl_tree('x12_asn');
+FROM x12.hl_tree((SELECT * FROM read_x12('samples/ship_notice_856.edi')));
 ```
 
 ### `x12.parties(rel)`
@@ -204,12 +183,9 @@ Columns: `filename`, `interchange_index`, `group_index`, `transaction_index`,
 `address_2`, `city`, `state`, `postal_code`, `country`.
 
 ```sql
-CREATE OR REPLACE VIEW x12_claims AS
-SELECT * FROM read_x12('test/fixtures/claims_837_multi.edi');
-
 SELECT interchange_index, entity_loop, role_code, entity_type,
        last_or_org_name, first_name, id_qualifier, entity_id
-FROM x12.entities('x12_claims');
+FROM x12.entities((SELECT * FROM read_x12('test/fixtures/claims_837_multi.edi')));
 ```
 
 ### `x12.refs(rel)`
@@ -230,5 +206,5 @@ format qualifiers) into normalized date/time columns: `filename`,
 
 ```sql
 SELECT interchange_index, qualifier, format_qualifier, start_date, end_date
-FROM x12.dates('x12_claims');
+FROM x12.dates((SELECT * FROM read_x12('test/fixtures/claims_837_multi.edi')));
 ```

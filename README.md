@@ -127,10 +127,13 @@ The default size limit is 64 MiB per transaction or segment. Set the named
 `VARCHAR` or `BLOB` and uses the default limit, with `tolerant` and
 `empty_as_null` as its second and third positional arguments.
 
-`x12_scanner` also ships an opt-in library of SQL macros in the `x12` schema for
-X12 dates, times, implied decimals, composites, loop and `HL` reconstruction,
-and universal segments (`N1`, `NM1`, `REF`, `DTM`/`DTP`). Enable them per
-session with `PRAGMA x12_macros;` (or on load with `x12_scanner_macros = true`);
+`x12_scanner` also ships an opt-in library of SQL helpers in the `x12` schema:
+scalar macros for X12 dates, times, implied decimals, composites, and qualifier
+pairs, plus table functions taking subqueries for loop and `HL` reconstruction,
+transaction summaries, warnings, and universal segments (`N1`, `NM1`, `REF`,
+`DTM`/`DTP`). Both inline into DuckDB's query plan so filter and projection
+pushdown into `read_x12` still apply. Enable them per session with
+`PRAGMA x12_macros;` (or on load with `x12_scanner_macros = true`);
 see [MACROS.md](MACROS.md) for the full reference.
 
 For example, decoding an invoice total (`TDS01`) takes just
@@ -140,22 +143,22 @@ using exact decimal arithmetic.
 
 ## Example views and queries
 
-These examples enable the built-in `x12` helper macros ([MACROS.md](MACROS.md))
+These examples enable the built-in `x12` SQL helpers ([MACROS.md](MACROS.md))
 to build views over common transaction sets.
 
 > The examples were drafted with generative AI.
 
 A few conventions make SQL on top of flat segments much cleaner:
 
-- **Opt-in helper macros**: run `PRAGMA x12_macros;` (or `SET x12_scanner_macros = true;`) to register `x12.dt`, `x12.nn`, `x12.num`, `x12.comp`, `x12.pair_any`, `x12.loops`, `x12.hl_tree`, `x12.parties`, `x12.entities`, and more in the `x12` schema without writing to your database file.
+- **Opt-in SQL helpers**: run `PRAGMA x12_macros;` (or `SET x12_scanner_macros = true;`) to register `x12.dt`, `x12.nn`, `x12.num`, `x12.comp`, `x12.pair_any`, `x12.loops`, `x12.hl_tree`, `x12.parties`, `x12.entities`, and more in the `x12` schema without writing to your database file.
 - **Empty elements**: pass `empty_as_null = true` to `read_x12` (or `x12_parse(content, tolerant, true)`), or use `x12.elem(elements, idx)` so empty `**` elements come back as `NULL` instead of `''`.
 - **Transaction key**: `(filename, interchange_index, group_index, transaction_index)` uniquely identifies a transaction across files, interchanges, and groups.
-- **Reconstructing loops**: use `x12.loops('x12_raw', 'IT1')` for flat repeating loops and `x12.hl_tree('x12_asn')` for `HL` hierarchies.
+- **Reconstructing loops**: use `x12.loops((SELECT * FROM x12_raw), 'IT1')` for flat repeating loops and `x12.hl_tree((SELECT * FROM read_x12('samples/ship_notice_856.edi')))` for `HL` hierarchies.
 - **Qualifier/value pairs**: segments like `IT1`, `PO1`, and `LIN` carry pairs whose order varies by trading partner; use `x12_pair(elements, start_idx, qualifier)` or `x12.pair_any(elements, start_idx, ['UP', 'EN', ...])` instead of hardcoding positions.
 
 ### Staging view
 
-Enable the `x12` macros and create this view before running the invoice and party examples.
+Enable the `x12` helpers and create this view before running the invoice example.
 
 ```sql
 PRAGMA x12_macros;
@@ -214,7 +217,7 @@ SELECT
     any_value(x12_pair(elements, 6, 'VN'))                           FILTER (WHERE tag = 'IT1') AS vendor_sku,
     any_value(x12.pair_any(elements, 6, ['UP', 'EN', 'SK', 'BP']))   FILTER (WHERE tag = 'IT1') AS item_code,
     string_agg(elements[5], ' ' ORDER BY segment_index)              FILTER (WHERE tag = 'PID') AS description
-FROM x12.loops('x12_raw', 'IT1')
+FROM x12.loops((SELECT * FROM x12_raw), 'IT1')
 WHERE transaction_type = '810'
 GROUP BY filename, interchange_index, group_index, transaction_index, transaction_control, line_loop;
 
@@ -271,13 +274,13 @@ LEFT JOIN charge_totals c USING (filename, interchange_index, group_index, trans
 
 ```sql
 -- Parties and addresses (N1/N2/N3/N4/PER) across 810, 850, 855, 856, 832, etc.
-CREATE OR REPLACE VIEW v_x12_parties AS
-SELECT * FROM x12.parties('x12_raw');
+SELECT party_loop, role_code, name, party_id, address_1, city, state, postal_code
+FROM x12.parties((SELECT * FROM read_x12('samples/orders.edi')));
 
 -- 855 PO acknowledgement line status (BAK + PO1/ACK loop).
-CREATE OR REPLACE VIEW x12_855 AS
-SELECT * FROM read_x12('test/fixtures/order_ack_855.edi', empty_as_null = true);
-
+WITH x12_855 AS (
+    SELECT * FROM read_x12('test/fixtures/order_ack_855.edi', empty_as_null = true)
+)
 SELECT
     (SELECT elements[3] FROM x12_855 b
      WHERE b.tag = 'BAK'
@@ -289,16 +292,12 @@ SELECT
     any_value(elements[1])          FILTER (WHERE tag = 'ACK') AS ack_status, -- IA=accepted, IB=backorder, IR=rejected
     any_value(x12.num(elements[2])) FILTER (WHERE tag = 'ACK') AS qty_acked,
     any_value(x12.dt(elements[5]))  FILTER (WHERE tag = 'ACK') AS est_ship_date
-FROM x12.loops('x12_855', 'PO1') l
+FROM x12.loops((SELECT * FROM x12_855), 'PO1') l
 WHERE transaction_type = '855'
 GROUP BY filename, interchange_index, group_index, transaction_index, loop_index
 ORDER BY loop_index;
 
 -- 856 ASN hierarchy (HL01 node ID, HL02 parent ID, HL03 level: S/O/P/I, plus hl_path and level_path).
-CREATE OR REPLACE VIEW x12_856 AS
-SELECT * FROM read_x12('samples/ship_notice_856.edi', empty_as_null = true);
-
-CREATE OR REPLACE VIEW v_856_hierarchy AS
 SELECT
     filename, interchange_index, group_index, transaction_index,
     hl_id, parent_hl_id, level_code, depth, hl_path, level_path,
@@ -306,7 +305,7 @@ SELECT
     any_value(elements[2])                 FILTER (WHERE tag = 'MAN' AND elements[1] = 'GM') AS sscc_18,
     any_value(x12_pair(elements, 2, 'UP')) FILTER (WHERE tag = 'LIN') AS upc,
     any_value(x12.num(elements[2]))        FILTER (WHERE tag = 'SN1') AS qty_shipped
-FROM x12.hl_tree('x12_856')
+FROM x12.hl_tree((SELECT * FROM read_x12('samples/ship_notice_856.edi', empty_as_null = true)))
 WHERE transaction_type = '856'
 GROUP BY ALL;
 
@@ -318,11 +317,8 @@ FROM read_x12('test/fixtures/claims_837_multi.edi')
 WHERE tag = 'SV1';
 
 -- Audit envelope/encoding warnings in tolerant mode.
-CREATE OR REPLACE VIEW x12_warn AS
-SELECT * FROM read_x12('test/fixtures/warn_855_ge_control.edi', tolerant = true);
-
 SELECT filename, sender_id, transaction_type, segment_index, tag, warning
-FROM x12.warnings('x12_warn');
+FROM x12.warnings((SELECT * FROM read_x12('test/fixtures/warn_855_ge_control.edi', tolerant = true)));
 
 -- Export an X12 file as newline-delimited JSON (.ndjson).
 COPY (SELECT * FROM read_x12('samples/orders.edi'))

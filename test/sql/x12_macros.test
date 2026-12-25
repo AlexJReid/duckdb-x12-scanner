@@ -1,10 +1,10 @@
 # name: test/sql/x12_macros.test
-# description: Opt-in embedded X12 SQL macros in the dedicated x12 schema
+# description: Opt-in X12 SQL helpers in the dedicated x12 schema
 # group: [sql]
 
 require x12_scanner
 
-# By default on LOAD, the dedicated `x12` macro schema is not registered.
+# By default on LOAD, the dedicated `x12` schema is not registered.
 query I
 SELECT count(*) FROM duckdb_functions() WHERE schema_name = 'x12';
 ----
@@ -137,14 +137,14 @@ SELECT x12.pair_any(['1', '12', 'EA', '24.50', '', 'VN', '', 'UP', '012345678905
 ----
 012345678905	{VN=SKU-4410, UP=012345678905}	true
 
-# Table macros: transactions & warnings
+# Table functions: transactions & warnings
 statement ok
 CREATE OR REPLACE VIEW v_multi AS
 SELECT * FROM read_x12(['test/fixtures/claims_837_multi.edi', 'test/fixtures/ack_ta1.edi']);
 
 query TTII
 SELECT transaction_type, COALESCE(transaction_control, '-'), segment_count, warning_segments
-FROM x12.transactions('v_multi')
+FROM x12.transactions((SELECT * FROM v_multi))
 ORDER BY filename, interchange_index;
 ----
 TA1	-	1	0
@@ -159,11 +159,11 @@ query ITI
 SELECT count(*),
        string_agg(DISTINCT tag, ',' ORDER BY tag),
        count_if(warning = 'X12.ENVELOPE.GE_CONTROL')
-FROM x12.warnings('v_warn');
+FROM x12.warnings((SELECT * FROM v_warn));
 ----
 3	GE,PID	1
 
-# Table macros: loops & README 810 invoice reconciliation (verifying post-TDS SAC is excluded from IT1 loops)
+# Table functions: loops & README 810 invoice reconciliation (verifying post-TDS SAC is excluded from IT1 loops)
 statement ok
 CREATE OR REPLACE VIEW x12_raw AS
 SELECT * FROM read_x12('test/fixtures/invoice_810_legacy.edi', empty_as_null = true);
@@ -194,7 +194,7 @@ SELECT
     any_value(x12_pair(elements, 6, 'VN'))                         FILTER (WHERE tag = 'IT1') AS vendor_sku,
     any_value(x12.pair_any(elements, 6, ['UP', 'EN', 'SK', 'BP'])) FILTER (WHERE tag = 'IT1') AS item_code,
     string_agg(elements[5], ' ' ORDER BY segment_index)            FILTER (WHERE tag = 'PID') AS description
-FROM x12.loops('x12_raw', 'IT1')
+FROM x12.loops((SELECT * FROM x12_raw), 'IT1')
 WHERE transaction_type = '810'
 GROUP BY filename, interchange_index, group_index, transaction_index, transaction_control, line_loop;
 
@@ -225,14 +225,18 @@ JOIN (SELECT filename, interchange_index, group_index, transaction_index,
 ----
 INV-31088	693.00	0.00	2	2
 
-# Table macros: hl_tree (856 ASN + malformed cycle/duplicate resilience on x12_parse without filename)
-statement ok
-CREATE OR REPLACE VIEW v_856 AS
-SELECT * FROM read_x12('samples/ship_notice_856.edi', empty_as_null = true);
+# A named stop list overrides the default and includes SAC after TDS.
+query I
+SELECT count(*) FROM x12.loops(
+    (SELECT * FROM read_x12('samples/invoice_810.edi')), 'IT1', stop_tags => ['SE']
+);
+----
+4
 
+# Table functions: hl_tree (856 ASN + malformed cycle/duplicate resilience on x12_parse without filename)
 query TTTITT
 SELECT tag, hl_id, level_code, depth, hl_path::VARCHAR, level_path::VARCHAR
-FROM x12.hl_tree('v_856')
+FROM x12.hl_tree((SELECT * FROM read_x12('samples/ship_notice_856.edi', empty_as_null = true)))
 WHERE tag IN ('N1', 'PRF', 'MAN', 'SN1')
 ORDER BY segment_index;
 ----
@@ -256,11 +260,11 @@ FROM unnest(x12_parse(
 )) AS u(s);
 
 query I
-SELECT count(*) FROM x12.hl_tree('v_hl_cycle');
+SELECT count(*) FROM x12.hl_tree((SELECT * FROM v_hl_cycle));
 ----
 2
 
-# Table macros: parties, entities, refs, dates (including x12_parse views without filename and non-N1 isolation)
+# Table functions: parties, entities, refs, dates (including x12_parse views without filename and non-N1 isolation)
 statement ok
 CREATE OR REPLACE VIEW v_party_isolation AS
 SELECT s.*
@@ -284,19 +288,19 @@ FROM unnest(x12_parse(
 
 query ITTTTT
 SELECT party_loop, role_code, address_1, address_2, city, state
-FROM x12.parties('v_party_isolation');
+FROM x12.parties((SELECT * FROM v_party_isolation));
 ----
 1	BY	400 COMMERCE WAY	SUITE 200	SEATTLE	WA
 
 query TTT
 SELECT qualifier, reference_id, description
-FROM x12.refs('v_party_isolation');
+FROM x12.refs((SELECT * FROM v_party_isolation));
 ----
 DP	DEPT-42	TOOLS
 
 query TTTT
 SELECT tag, qualifier, start_date::VARCHAR, time_value::VARCHAR
-FROM x12.dates('v_party_isolation');
+FROM x12.dates((SELECT * FROM v_party_isolation));
 ----
 DTM	002	2026-03-20	08:30:00
 
@@ -306,7 +310,7 @@ SELECT * FROM read_x12('test/fixtures/claims_837_multi.edi');
 
 query ITTTT
 SELECT entity_loop, role_code, last_or_org_name, COALESCE(first_name, '-'), entity_id
-FROM x12.entities('v_837')
+FROM x12.entities((SELECT * FROM v_837))
 WHERE interchange_index = 1
 ORDER BY entity_loop;
 ----
@@ -316,12 +320,48 @@ ORDER BY entity_loop;
 
 query TTTT
 SELECT qualifier, format_qualifier, start_date::VARCHAR, end_date::VARCHAR
-FROM x12.dates('v_837')
+FROM x12.dates((SELECT * FROM v_837))
 WHERE interchange_index = 1
 ORDER BY segment_index;
 ----
 434	RD8	2026-04-09	2026-04-10
 472	D8	2026-04-09	2026-04-09
+
+# Column pruning (count(*), narrow projections, CTEs), reversed input ordering, NULL start_tag, and binder validation.
+query III
+SELECT (SELECT count(*) FROM x12.loops((SELECT * FROM read_x12('samples/orders.edi')), 'PO1')),
+       (SELECT count(*) FROM x12.loops((SELECT * FROM read_x12('samples/orders.edi') ORDER BY segment_index DESC), 'PO1')),
+       (SELECT count(*) FROM x12.loops((SELECT * FROM read_x12('samples/orders.edi')), NULL));
+----
+6	6	0
+
+query ITTT
+SELECT entity_loop, role_code, last_or_org_name, entity_id
+FROM x12.entities((SELECT * FROM v_837 ORDER BY segment_index DESC))
+WHERE interchange_index = 1
+ORDER BY entity_loop;
+----
+1	85	SUMMIT FAMILY CLINIC	1987654321
+2	IL	SMITH	MBR10042
+3	QC	SMITH	PAT20084
+
+query I
+WITH looped AS (
+    SELECT * FROM x12.loops((SELECT * FROM read_x12('samples/orders.edi')), 'PO1')
+)
+SELECT sum(loop_index)::BIGINT FROM looped;
+----
+12
+
+statement error
+SELECT * FROM x12.parties((SELECT 1 AS interchange_index, 1 AS group_index, 1 AS transaction_index, 1 AS segment_index));
+----
+X12 table input requires column tag
+
+statement error
+SELECT * FROM x12.parties((SELECT 1 AS interchange_index, 1 AS group_index, 1 AS transaction_index, '850' AS transaction_type, '0001' AS transaction_control, 1 AS segment_index, 'N1' AS tag, 'bad' AS elements));
+----
+X12 table input requires column elements to have type VARCHAR[]
 
 # Disabling removes `system.x12` from `search_path` so unqualified names are no longer bound.
 statement ok
