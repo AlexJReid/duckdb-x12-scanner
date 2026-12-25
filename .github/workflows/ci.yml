@@ -133,7 +133,7 @@ jobs:
           TAG: ${{ github.ref_name }}
         shell: bash
         run: |
-          assets=(release/*.duckdb_extension release/x12-scanner-extension-repository.tar.gz)
+          assets=(release/*.duckdb_extension.zip release/x12-scanner-extension-repository.tar.gz)
 
           if gh release view -- "$TAG" >/dev/null; then
             gh release upload --clobber -- "$TAG" "${assets[@]}"

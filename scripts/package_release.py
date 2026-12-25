@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import zipfile
 
 
 def sign(binary: bytes, key: Path, public_key: Path) -> bytes:
@@ -70,7 +71,9 @@ def main() -> None:
             artifact_dir = f"x12_scanner-v{args.duckdb_version}-extension-{platform}"
             artifact = Path("artifacts") / artifact_dir / "x12_scanner.duckdb_extension"
             signed = sign(artifact.read_bytes(), key, public_key)
-            (release / f"x12_scanner-{platform}.duckdb_extension").write_bytes(signed)
+            archive = release / f"x12_scanner-{platform}.duckdb_extension.zip"
+            with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as output:
+                output.writestr("x12_scanner.duckdb_extension", signed)
             destination = repository / f"v{args.duckdb_version}" / platform
             destination.mkdir(parents=True)
             with gzip.open(destination / "x12_scanner.duckdb_extension.gz", "wb") as output:
