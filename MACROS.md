@@ -122,12 +122,22 @@ SELECT filename, segment_index, tag, warning
 FROM x12.warnings((SELECT * FROM read_x12('test/fixtures/warn_855_ge_control.edi', tolerant = true)));
 ```
 
-### `x12.loops(rel, start_tag, stop_tags => ['CTT', 'TDS', 'SE'])`
+### `x12.loops(rel, start_tag, stop_tags => ['CTT', 'TDS', 'SE'], include_start => false, transaction_key => NULL)`
 
 Reconstructs flat repeating loops (`PO1`, `IT1`, `LIN`, `LX`, `CLP`, `ENT`,
 etc.). Preserves all columns of `rel` and appends a 1-based `loop_index` per
 transaction, excluding header segments before the first `start_tag` and
 summary/trailer segments from `stop_tags` onward.
+
+Set `include_start => true` to append `loop_start_index`, the original
+`segment_index` of the opening segment. If the input already has a non-null
+key unique to each transaction across all files, pass its column name with
+`transaction_key => '_tx_id'` to partition by that key alone. Reused keys
+will combine unrelated transactions. The default uses the envelope indices
+and filename when present. With a supplied key and the reader's non-null
+`UBIGINT` segment indices, the helper sorts the start indices within each
+transaction and uses binary search to find the current loop. Segment indices
+may have gaps and the input may arrive out of order.
 
 ```sql
 SELECT

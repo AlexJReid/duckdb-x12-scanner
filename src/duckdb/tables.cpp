@@ -85,7 +85,7 @@ std::string quote_ident(const Identifier &ident)
 
 template <Helper helper>
 std::string build_helper_sql(const TableFunctionBindInput &input, bool has_filename,
-                             const std::string &fn_col)
+                             const std::string &fn_col, idx_t segment_column)
 {
     const std::string fn_expr = has_filename ? ("b." + fn_col) : "NULL::VARCHAR";
 
@@ -197,10 +197,57 @@ ORDER BY filename NULLS FIRST, s.segment_index NULLS FIRST
         const Value &stops_val = input.named_parameters.at(Identifier("stop_tags"));
         const std::string stops_sql =
             stops_val.IsNull() ? "[]::VARCHAR[]" : stops_val.ToSQLString();
-        const std::string part_cols =
-            has_filename
-                ? (fn_col + ", interchange_index, group_index, transaction_index")
-                : "interchange_index, group_index, transaction_index";
+        std::string part_cols =
+            has_filename ? (fn_col + ", interchange_index, group_index, transaction_index")
+                         : "interchange_index, group_index, transaction_index";
+        const auto &key = input.named_parameters.at(Identifier("transaction_key"));
+        if (!key.IsNull()) {
+            const Identifier name(key.GetValue<std::string>());
+            bool found = false;
+            for (const auto &column : input.input_table_names) {
+                if (column == name) {
+                    if (found) {
+                        throw BinderException("X12 loop transaction key is ambiguous");
+                    }
+                    part_cols = quote_ident(column);
+                    found = true;
+                }
+            }
+            if (!found) {
+                throw BinderException("X12 loop transaction key column missing");
+            }
+        }
+        const auto &include_start = input.named_parameters.at(Identifier("include_start"));
+        const bool emit_start = !include_start.IsNull() && include_start.GetValue<bool>();
+        // With a compact transaction key, sort just the starts and probe one
+        // list per segment. The earliest stop closes all later loops too.
+        if (!key.IsNull() && input.input_table_types[segment_column] == LogicalType::UBIGINT) {
+            const std::string extra =
+                emit_start
+                    ? ", b.starts[x12_loop_ordinal(b.starts, s.segment_index)] AS loop_start_index"
+                    : "";
+            return StringUtil::Format(R"SQL(
+WITH _x12_in AS (
+    SELECT * FROM __x12_input WHERE transaction_index IS NOT NULL
+), bounds AS (
+    SELECT %s AS tx,
+           list_sort(list(segment_index) FILTER (WHERE tag = %s), 'ASC', 'NULLS LAST') AS starts,
+           min(segment_index) FILTER (WHERE tag <> %s) AS stop_idx
+    FROM _x12_in
+    WHERE tag = %s OR list_contains(%s, tag)
+    GROUP BY 1
+)
+SELECT s.*, x12_loop_ordinal(b.starts, s.segment_index)::HUGEINT AS loop_index %s
+FROM _x12_in s JOIN bounds b ON s.%s IS NOT DISTINCT FROM b.tx
+WHERE s.segment_index >= b.starts[1] AND (b.stop_idx IS NULL OR s.segment_index < b.stop_idx)
+)SQL",
+                                      part_cols, start_sql, start_sql, start_sql, stops_sql, extra,
+                                      part_cols);
+        }
+        const std::string extra = emit_start
+                                      ? ", MAX(segment_index) FILTER (WHERE tag = " + start_sql +
+                                            ") OVER w AS loop_start_index"
+                                      : "";
         return StringUtil::Format(R"SQL(
 WITH _x12_in AS (
     SELECT * FROM __x12_input
@@ -208,22 +255,20 @@ WITH _x12_in AS (
 scoped AS (
     SELECT
         *,
-        SUM(CASE WHEN tag = %s THEN 1 ELSE 0 END) OVER (
-            PARTITION BY %s
-            ORDER BY segment_index
-        ) AS loop_index,
-        SUM(CASE WHEN tag <> %s AND list_contains(%s, tag) THEN 1 ELSE 0 END) OVER (
-            PARTITION BY %s
-            ORDER BY segment_index
-        ) AS __x12_in_stop
+        (COUNT(*) FILTER (WHERE tag = %s) OVER w)::HUGEINT AS loop_index,
+        COUNT(*) FILTER (WHERE tag <> %s AND list_contains(%s, tag)) OVER w AS __x12_in_stop
+        %s
     FROM _x12_in
     WHERE transaction_index IS NOT NULL
+    WINDOW w AS (PARTITION BY %s ORDER BY segment_index)
 )
 SELECT * EXCLUDE (__x12_in_stop)
 FROM scoped
-WHERE loop_index > 0 AND __x12_in_stop = 0
+WHERE %s AND __x12_in_stop = 0
 )SQL",
-                                  start_sql, part_cols, start_sql, stops_sql, part_cols);
+                                  start_sql, start_sql, stops_sql, extra, part_cols,
+                                  extra.empty() ? "loop_index > 0"
+                                                : "loop_start_index IS NOT NULL");
     } else if constexpr (helper == Helper::Hierarchy) {
         return StringUtil::Format(R"SQL(
 WITH RECURSIVE _x12_in AS (
@@ -652,7 +697,7 @@ unique_ptr<TableRef> bind_table_replace(ClientContext &context, TableFunctionBin
     for (auto column : kKeyCols) {
         require(column);
     }
-    require(Column::segment_index);
+    const auto segment_column = require(Column::segment_index);
     require(Column::tag);
 
     if constexpr (helper == Helper::Hierarchy) {
@@ -714,10 +759,11 @@ unique_ptr<TableRef> bind_table_replace(ClientContext &context, TableFunctionBin
     src_binder->bind_context.AddGenericBinding(root_idx, Identifier("b"), deduped_names,
                                                input.input_table_types);
 
-    const std::string sql = build_helper_sql<helper>(input, has_filename, fn_col);
+    const std::string sql = build_helper_sql<helper>(input, has_filename, fn_col, segment_column);
     auto parser = Parser::GetBuiltinParser();
     parser.ParseQuery(sql);
-    auto select_stmt = unique_ptr_cast<SQLStatement, SelectStatement>(std::move(parser.statements[0]));
+    auto select_stmt =
+        unique_ptr_cast<SQLStatement, SelectStatement>(std::move(parser.statements[0]));
 
     auto cte_it = select_stmt->node->cte_map.map.find(Identifier("_x12_in"));
     auto &in_select = cte_it->second->query_node->Cast<SelectNode>();
@@ -734,6 +780,9 @@ CreateTableFunctionInfo make_function(const char *name, const char *description)
     auto signature = FunctionSignature().AddPositionalOnly("input", LogicalType::TABLE);
     if constexpr (helper == Helper::Loops) {
         signature.AddPositionalOnly("start_tag", LogicalType::VARCHAR);
+        signature.AddKeywordOnly("transaction_key", LogicalType::VARCHAR,
+                                 Value(LogicalType::VARCHAR));
+        signature.AddKeywordOnly("include_start", LogicalType::BOOLEAN, Value(false));
         signature.AddKeywordOnly(
             "stop_tags", LogicalType::LIST(LogicalType::VARCHAR),
             Value::LIST(LogicalType::VARCHAR, {Value("CTT"), Value("TDS"), Value("SE")}));

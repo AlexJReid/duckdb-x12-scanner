@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <unordered_set>
 #include <utility>
 
 namespace duckdb_x12
@@ -369,7 +370,7 @@ void parse(DataChunk &input, ExpressionState &, Vector &output)
 
 // Search from the 1-based start position. A first match with a NULL value
 // takes precedence over any later match.
-void pair(DataChunk &input, ExpressionState &, Vector &output)
+template <bool any> void pair(DataChunk &input, ExpressionState &, Vector &output)
 {
     UnifiedVectorFormat lists_data;
     compat::to_unified_format(input.data[0], input.size(), lists_data);
@@ -386,7 +387,13 @@ void pair(DataChunk &input, ExpressionState &, Vector &output)
 
     UnifiedVectorFormat qualifiers_data;
     compat::to_unified_format(input.data[2], input.size(), qualifiers_data);
-    const auto *qualifiers = UnifiedVectorFormat::GetData<string_t>(qualifiers_data);
+    UnifiedVectorFormat choices;
+    if constexpr (any) {
+        compat::to_unified_format(compat::list_child(input.data[2]),
+                                  ListVector::GetListSize(input.data[2]), choices);
+    }
+    const auto &values = any ? choices : qualifiers_data;
+    const auto *qualifiers = UnifiedVectorFormat::GetData<string_t>(values);
 
     compat::set_flat_size(output, input.size());
     auto *result = compat::flat_data<string_t>(output);
@@ -402,23 +409,137 @@ void pair(DataChunk &input, ExpressionState &, Vector &output)
         }
         const auto &list = lists[list_idx];
         const auto start = static_cast<idx_t>(starts[start_idx] - 1);
-        const auto &want = qualifiers[qual_idx];
+        list_entry_t range(qual_idx, 1);
+        if constexpr (any) {
+            range = UnifiedVectorFormat::GetData<list_entry_t>(qualifiers_data)[qual_idx];
+        }
         bool found = false;
-        for (idx_t i = start; i + 1 < list.length; i += 2) {
-            const auto key_idx = items_data.sel->get_index(list.offset + i);
-            if (!items_data.validity.RowIsValid(key_idx) || items[key_idx] != want) {
+        for (idx_t q = 0; q < range.length && !found; ++q) {
+            const auto idx = any ? values.sel->get_index(range.offset + q) : qual_idx;
+            if (!values.validity.RowIsValid(idx))
                 continue;
+            const auto &want = qualifiers[idx];
+            for (idx_t i = start; i + 1 < list.length; i += 2) {
+                const auto key_idx = items_data.sel->get_index(list.offset + i);
+                if (!items_data.validity.RowIsValid(key_idx) || items[key_idx] != want) {
+                    continue;
+                }
+                const auto val_idx = items_data.sel->get_index(list.offset + i + 1);
+                if (items_data.validity.RowIsValid(val_idx) &&
+                    (!any || items[val_idx].GetSize() != 0)) {
+                    result[row] = StringVector::AddString(output, items[val_idx]);
+                    found = true;
+                }
+                break;
             }
-            const auto val_idx = items_data.sel->get_index(list.offset + i + 1);
-            if (items_data.validity.RowIsValid(val_idx)) {
-                result[row] = StringVector::AddString(output, items[val_idx]);
-                found = true;
-            }
-            break;
         }
         if (!found) {
             FlatVector::SetNull(output, row, true);
         }
+    }
+}
+
+void pairs(DataChunk &input, ExpressionState &, Vector &output)
+{
+    UnifiedVectorFormat lists_data;
+    compat::to_unified_format(input.data[0], input.size(), lists_data);
+    const auto *lists = UnifiedVectorFormat::GetData<list_entry_t>(lists_data);
+
+    UnifiedVectorFormat items_data;
+    compat::to_unified_format(compat::list_child(input.data[0]),
+                              ListVector::GetListSize(input.data[0]), items_data);
+    const auto *items = UnifiedVectorFormat::GetData<string_t>(items_data);
+
+    UnifiedVectorFormat starts_data;
+    compat::to_unified_format(input.data[1], input.size(), starts_data);
+    const auto *starts = UnifiedVectorFormat::GetData<int64_t>(starts_data);
+
+    compat::set_flat_size(output, input.size());
+    auto *entries = compat::flat_data<list_entry_t>(output);
+    idx_t capacity = 0;
+    for (idx_t row = 0; row < input.size(); ++row) {
+        const auto li = lists_data.sel->get_index(row);
+        const auto si = starts_data.sel->get_index(row);
+        if (!lists_data.validity.RowIsValid(li) || !starts_data.validity.RowIsValid(si) ||
+            starts[si] < 1) {
+            FlatVector::SetNull(output, row, true);
+            entries[row] = {0, 0};
+            continue;
+        }
+        const auto &list = lists[li];
+        const auto start = static_cast<idx_t>(starts[si] - 1);
+        entries[row] = {list.offset + std::min(start, list.length),
+                        (list.length - std::min(start, list.length)) / 2};
+        capacity += entries[row].length;
+    }
+    ListVector::Reserve(output, capacity);
+    ListVector::SetListSize(output, capacity);
+    auto &child = compat::list_child(output);
+    auto &keys = compat::struct_child(child, 0);
+    auto &vals = compat::struct_child(child, 1);
+    auto *k = compat::flat_data<string_t>(keys);
+    auto *v = compat::flat_data<string_t>(vals);
+    idx_t n = 0;
+    std::unordered_set<std::string_view> seen;
+    for (idx_t row = 0; row < input.size(); ++row) {
+        const auto source = entries[row];
+        const auto begin = n;
+        seen.clear();
+        for (idx_t i = 0; i < source.length; ++i) {
+            const auto key = items_data.sel->get_index(source.offset + 2 * i);
+            if (!items_data.validity.RowIsValid(key) || !items[key].GetSize())
+                continue;
+            // Avoid hashing and allocation for short segment lists.
+            if (source.length <= 16) {
+                if (std::find(k + begin, k + n, items[key]) != k + n)
+                    continue;
+            } else if (!seen.emplace(items[key].GetData(), items[key].GetSize()).second)
+                continue;
+            k[n] = StringVector::AddString(keys, items[key]);
+            const auto val = items_data.sel->get_index(source.offset + 2 * i + 1);
+            if (items_data.validity.RowIsValid(val) && items[val].GetSize())
+                v[n] = StringVector::AddString(vals, items[val]);
+            else
+                FlatVector::SetNull(vals, n, true);
+            ++n;
+        }
+        entries[row] = {begin, n - begin};
+    }
+    ListVector::SetListSize(output, n);
+}
+
+// Count sorted loop starts at or before a segment, including tied starts.
+void loop_ordinal(DataChunk &input, ExpressionState &, Vector &output)
+{
+    UnifiedVectorFormat lists, starts, positions;
+    compat::to_unified_format(input.data[0], input.size(), lists);
+    compat::to_unified_format(compat::list_child(input.data[0]),
+                              ListVector::GetListSize(input.data[0]), starts);
+    compat::to_unified_format(input.data[1], input.size(), positions);
+    const auto *entries = UnifiedVectorFormat::GetData<list_entry_t>(lists);
+    const auto *indices = UnifiedVectorFormat::GetData<uint64_t>(starts);
+    const auto *segments = UnifiedVectorFormat::GetData<uint64_t>(positions);
+    compat::set_flat_size(output, input.size());
+    auto *result = compat::flat_data<int64_t>(output);
+    for (idx_t row = 0; row < input.size(); ++row) {
+        const auto li = lists.sel->get_index(row);
+        const auto pi = positions.sel->get_index(row);
+        if (!lists.validity.RowIsValid(li) || !positions.validity.RowIsValid(pi)) {
+            FlatVector::SetNull(output, row, true);
+            continue;
+        }
+        const auto &entry = entries[li];
+        idx_t lo = 0, hi = entry.length;
+        while (lo < hi) {
+            const auto mid = lo + (hi - lo) / 2;
+            const auto idx = starts.sel->get_index(entry.offset + mid);
+            if (starts.validity.RowIsValid(idx) && indices[idx] <= segments[pi]) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        result[row] = static_cast<int64_t>(lo);
     }
 }
 
@@ -446,10 +567,19 @@ void register_scalars(ExtensionLoader &loader)
     parse_info.descriptions.push_back(std::move(parse_desc));
     loader.RegisterFunction(std::move(parse_info));
 
+    loader.RegisterFunction(ScalarFunction(
+        "x12_loop_ordinal", {LogicalType::LIST(LogicalType::UBIGINT), LogicalType::UBIGINT},
+        LogicalType::BIGINT, loop_ordinal));
+    const auto strings = LogicalType::LIST(LogicalType::VARCHAR);
+    loader.RegisterFunction(ScalarFunction("x12_pair_any", {strings, LogicalType::BIGINT, strings},
+                                           LogicalType::VARCHAR, pair<true>));
+    loader.RegisterFunction(
+        ScalarFunction("x12_pairs", {strings, LogicalType::BIGINT},
+                       LogicalType::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR), pairs));
     ScalarFunction lookup(
         "x12_pair",
         {LogicalType::LIST(LogicalType::VARCHAR), LogicalType::BIGINT, LogicalType::VARCHAR},
-        LogicalType::VARCHAR, pair);
+        LogicalType::VARCHAR, pair<false>);
     CreateScalarFunctionInfo pair_info(std::move(lookup));
     FunctionDescription pair_desc;
     pair_desc.description =

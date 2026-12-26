@@ -103,33 +103,11 @@ CREATE MACRO rep(elem, rep_sep := '^') AS
 
 -- Look up the first non-empty value matching any qualifier in priority order starting at a 1-based index
 CREATE MACRO pair_any(elements, start_idx, qualifiers) AS
-    CASE
-        WHEN elements IS NULL OR start_idx IS NULL OR start_idx < 1 OR qualifiers IS NULL THEN NULL::VARCHAR
-        ELSE list_filter(
-            list_transform(qualifiers, lambda q: NULLIF(x12_pair(elements, start_idx, q), '')),
-            lambda v: v IS NOT NULL
-        )[1]
-    END;
+    x12_pair_any(elements, start_idx, qualifiers);
 
 -- Extract all alternating qualifier/value pairs from a 1-based start index into a MAP(VARCHAR, VARCHAR)
 CREATE MACRO pairs(elements, start_idx := 1) AS
-    CASE
-        WHEN elements IS NULL OR start_idx IS NULL OR start_idx < 1 THEN NULL::MAP(VARCHAR, VARCHAR)
-        WHEN start_idx + 1 > len(elements) THEN MAP {}::MAP(VARCHAR, VARCHAR)
-        ELSE map_from_entries(
-            list_transform(
-                list_filter(
-                    range(start_idx::BIGINT, len(elements)::BIGINT, 2),
-                    lambda i: NULLIF(elements[i], '') IS NOT NULL
-                          AND NOT list_contains(
-                              list_transform(range(start_idx::BIGINT, i, 2), lambda j: elements[j]),
-                              elements[i]
-                          )
-                ),
-                lambda i: {'k': elements[i], 'v': NULLIF(elements[i + 1], '')}
-            )
-        )
-    END;
+    x12_pairs(elements, start_idx);
 
 -- Pack transaction envelope coordinates into a canonical struct key
 CREATE MACRO tx_key(interchange_index, group_index, transaction_index) AS
