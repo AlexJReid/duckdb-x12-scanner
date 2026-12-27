@@ -25,19 +25,11 @@ As you can see, it's not going to win any prizes for beauty. It is much more pal
 
 ## Use cases
 
-- **Query EDI in place.** Read from X12 on your Data Lake (including any storage extensions you have loaded, i.e. s3://, az://). Pull SKUs and quantities from purchase orders, check which lines were backordered in an 855 acknowledgement, or inspect envelope warnings by trading partner. 
+- **Query EDI in place.** Read from X12 on your Data Lake (including any storage extensions you have loaded, i.e. s3://, az://). Pull SKUs and quantities from purchase orders, check which lines were backordered in an 855 acknowledgement, or inspect envelope warnings by trading partner.
 - **Reconcile transactions.** Group segments into invoice headers, line items, and charges, then compare the calculated total with the total reported in `TDS`.
-- **Build Parquet or JSON datasets.** DuckDB is a Swiss Army knife! It can map, aggregate, clean, format, export... and that is not even scratching the surface. Map elements to named, typed columns, perhaps with views for ease of use, and export the result with `COPY`. For example, after creating the [810 invoice views](#810-invoice) below, export one row per invoice line item to Parquet, or dump an X12 file straight to `.ndjson`:
+- **Build Parquet or JSON datasets.** Map elements to typed columns and export invoice lines to Parquet, or write every segment to newline-delimited JSON.
 
-  ```sql
-  COPY (SELECT * FROM v_810_lines)
-  TO 'invoice_lines.parquet' (FORMAT PARQUET);
-
-  COPY (SELECT * FROM read_x12('samples/orders.edi'))
-  TO 'orders.ndjson' (FORMAT JSON);
-  ```
-
-More examples [below](#example-views-and-queries).
+See the [SQL examples](#example-views-and-queries).
 
 ## Getting started
 
@@ -58,10 +50,6 @@ Windows x64.
 SET allow_extension_repositories = 'allowed';
 CREATE EXTENSION REPOSITORY x12_repo WITH PREFIX 'https://alexjreid.github.io/duckdb-x12-scanner';
 INSTALL AND LOAD x12_scanner FROM x12_repo;
-
-SELECT segment_index, tag, elements
-FROM read_x12('samples/orders.edi')
-LIMIT 5;
 ```
 
 In later sessions, set `allow_extension_repositories` as above and run
@@ -79,10 +67,6 @@ duckdb -unsigned
 
 ```sql
 LOAD './build/release/extension/x12_scanner/x12_scanner.duckdb_extension';
-
-SELECT segment_index, tag, elements
-FROM read_x12('samples/orders.edi')
-LIMIT 5;
 ```
 
 ## Which extension should I use?
@@ -94,7 +78,7 @@ across files with projection pushdown and strict envelope validation. In the
 128-file segment-count benchmark, it ran about 58 times faster than the community
 `x12` extension. See [vs. community `x12`](#vs-community-x12). The business context comes from the
 SQL views and helper macros you write for each transaction set and trading
-partner. The [invoice views below](#810-invoice) show how to turn those rows
+partner. The [invoice views](examples/invoice_810.sql) show how to turn those rows
 into headers, line items, and charges.
 
 The community `x12` extension handles lookups such as the first transaction
@@ -107,6 +91,11 @@ services, payments, and adjustments, and can write 835 files.
 [Community `oxedi`](https://duckdb.org/community_extensions/extensions/oxedi)
 
 ## Usage
+
+For a `VARCHAR` or `BLOB` column, [inspect documents](MACROS.md#document-inspection)
+with `x12_sniff` (ISA header), `x12_type` (first transaction), `x12_count` (all
+segments) or `x12_validate` (first envelope error). These functions are available
+as soon as you load the extension.
 
 ```sql
 -- A path, a list of paths, /dev/stdin, or s3:// and https:// with httpfs loaded.
@@ -149,205 +138,13 @@ using exact decimal arithmetic.
 
 ## Example views and queries
 
-These examples enable the built-in `x12` SQL helpers ([MACROS.md](MACROS.md))
-to build views over common transaction sets.
+[Run these SQL scripts](examples/) from the repository root after loading the extension.
 
-> The examples were drafted with generative AI.
-
-A few conventions make SQL on top of flat segments much cleaner:
-
-- **Opt-in SQL helpers**: run `PRAGMA x12_macros;` (or `SET x12_scanner_macros = true;`) to register `x12.dt`, `x12.nn`, `x12.num`, `x12.comp`, `x12.pair_any`, `x12.loops`, `x12.hl_tree`, `x12.parties`, `x12.entities`, and more in the `x12` schema without writing to your database file.
-- **Empty elements**: pass `empty_as_null = true` to `read_x12` (or `x12_parse(content, tolerant, true)`), or use `x12.elem(elements, idx)` so empty `**` elements come back as `NULL` instead of `''`.
-- **Transaction key**: `(filename, interchange_index, group_index, transaction_index)` uniquely identifies a transaction across files, interchanges, and groups.
-- **Reconstructing loops**: use `x12.loops((SELECT * FROM x12_raw), 'IT1')` for flat repeating loops and `x12.hl_tree((SELECT * FROM read_x12('samples/ship_notice_856.edi')))` for `HL` hierarchies.
-- **Qualifier/value pairs**: segments like `IT1`, `PO1`, and `LIN` carry pairs whose order varies by trading partner; use `x12_pair(elements, start_idx, qualifier)` or `x12.pair_any(elements, start_idx, ['UP', 'EN', ...])` instead of hardcoding positions.
-
-### Staging view
-
-Enable the `x12` helpers and create this view before running the invoice example.
-
-```sql
-PRAGMA x12_macros;
-
--- Point downstream views at read_x12 with a path or glob.
-CREATE OR REPLACE VIEW x12_raw AS
-SELECT * FROM read_x12('test/fixtures/invoice_810_legacy.edi', empty_as_null = true);
-```
-
-### 810 Invoice
-
-`TDS01` and `SAC05` are implied-2-decimal (`N2`) integers (`47740` is `477.40`), decoded as exact `DECIMAL(18, 2)` values with `x12.nn(...)`.
-
-```sql
--- One row per invoice (BIG, ITD, N1, TDS, CTT).
--- Ensure you've run PRAGMA x12_macros and CREATE OR REPLACE VIEW x12_raw first.
-CREATE OR REPLACE VIEW v_810_headers AS
-SELECT
-    filename,
-    interchange_index,
-    group_index,
-    transaction_index,
-    sender_id,
-    receiver_id,
-    transaction_control,
-    version,
-    any_value(x12.dt(elements[1])) FILTER (WHERE tag = 'BIG') AS invoice_date,
-    any_value(elements[2])         FILTER (WHERE tag = 'BIG') AS invoice_number,
-    any_value(x12.dt(elements[3])) FILTER (WHERE tag = 'BIG') AS po_date,
-    any_value(elements[4])         FILTER (WHERE tag = 'BIG') AS po_number,
-    any_value(elements[7])         FILTER (WHERE tag = 'BIG') AS transaction_code,
-    any_value(elements[12])        FILTER (WHERE tag = 'ITD') AS payment_terms,
-    any_value(elements[2])         FILTER (WHERE tag = 'N1' AND elements[1] IN ('BT', 'BS', 'BY')) AS buyer_name,
-    any_value(elements[4])         FILTER (WHERE tag = 'N1' AND elements[1] IN ('BT', 'BS', 'BY')) AS buyer_id,
-    any_value(elements[2])         FILTER (WHERE tag = 'N1' AND elements[1] IN ('SE', 'RI', 'VN')) AS seller_name,
-    any_value(x12.nn(elements[1])) FILTER (WHERE tag = 'TDS') AS invoice_total,
-    any_value(x12.n0(elements[1])) FILTER (WHERE tag = 'CTT') AS reported_line_count
-FROM x12_raw
-WHERE transaction_type = '810'
-  AND transaction_index IS NOT NULL
-GROUP BY ALL;
-
--- One row per line item (IT1 and any PID descriptions in its loop).
-CREATE OR REPLACE VIEW v_810_lines AS
-SELECT
-    filename,
-    interchange_index,
-    group_index,
-    transaction_index,
-    transaction_control,
-    loop_index AS line_loop,
-    any_value(elements[1])                                           FILTER (WHERE tag = 'IT1') AS line_id,
-    any_value(x12.num(elements[2]))                                  FILTER (WHERE tag = 'IT1') AS qty_invoiced,
-    any_value(elements[3])                                           FILTER (WHERE tag = 'IT1') AS uom,
-    any_value(x12.num(elements[4]))                                  FILTER (WHERE tag = 'IT1') AS unit_price,
-    any_value(x12_pair(elements, 6, 'VN'))                           FILTER (WHERE tag = 'IT1') AS vendor_sku,
-    any_value(x12.pair_any(elements, 6, ['UP', 'EN', 'SK', 'BP']))   FILTER (WHERE tag = 'IT1') AS item_code,
-    string_agg(elements[5], ' ' ORDER BY segment_index)              FILTER (WHERE tag = 'PID') AS description
-FROM x12.loops((SELECT * FROM x12_raw), 'IT1')
-WHERE transaction_type = '810'
-GROUP BY filename, interchange_index, group_index, transaction_index, transaction_control, line_loop;
-
--- Charges and allowances (SAC): 'C' = charge, 'A' = allowance.
-CREATE OR REPLACE VIEW v_810_charges AS
-SELECT
-    filename,
-    interchange_index,
-    group_index,
-    transaction_index,
-    transaction_control,
-    segment_index,
-    elements[1] AS indicator,
-    elements[2] AS service_code,
-    CASE elements[1]
-        WHEN 'A' THEN -x12.nn(elements[5])
-        ELSE           x12.nn(elements[5])
-    END AS signed_amount,
-    elements[15] AS description
-FROM x12_raw
-WHERE transaction_type = '810'
-  AND tag = 'SAC';
-
--- Reconcile line totals + charges against TDS.
-WITH line_totals AS (
-    SELECT filename, interchange_index, group_index, transaction_index,
-           COUNT(*) AS actual_lines,
-           SUM(qty_invoiced * unit_price) AS lines_subtotal
-    FROM v_810_lines
-    GROUP BY ALL
-),
-charge_totals AS (
-    SELECT filename, interchange_index, group_index, transaction_index,
-           SUM(signed_amount) AS net_charges
-    FROM v_810_charges
-    GROUP BY ALL
-)
-SELECT
-    h.invoice_number,
-    h.po_number,
-    h.invoice_date,
-    h.invoice_total,
-    COALESCE(l.lines_subtotal, 0) AS lines_subtotal,
-    COALESCE(c.net_charges, 0)    AS net_charges,
-    ROUND(COALESCE(l.lines_subtotal, 0) + COALESCE(c.net_charges, 0) - h.invoice_total, 2) AS variance,
-    h.reported_line_count,
-    l.actual_lines
-FROM v_810_headers h
-LEFT JOIN line_totals   l USING (filename, interchange_index, group_index, transaction_index)
-LEFT JOIN charge_totals c USING (filename, interchange_index, group_index, transaction_index);
-```
-
-### Reusable patterns for other sets
-
-```sql
--- Parties and addresses (N1/N2/N3/N4/PER) across 810, 850, 855, 856, 832, etc.
-SELECT party_loop, role_code, name, party_id, address_1, city, state, postal_code
-FROM x12.parties((SELECT * FROM read_x12('samples/orders.edi')));
-
--- 855 PO acknowledgement line status (one row per PO1, an ordered list of ACKs).
--- ACK tuples preserve status, quantity, unit, and qualified date. ACK04=068 means
--- scheduled ship; other qualifiers can convey other dates. Only sum ACK02 when
--- quantities are additive and in the same unit. The total can include backorders.
-WITH x12_855 AS (
-    SELECT * FROM read_x12('test/fixtures/split_ack_855.edi', empty_as_null = true)
-),
-headers AS (
-    SELECT filename, interchange_index, group_index, transaction_index,
-           any_value(elements[3]) FILTER (WHERE tag = 'BAK') AS po_number
-    FROM x12_855
-    WHERE transaction_type = '855'
-    GROUP BY filename, interchange_index, group_index, transaction_index
-),
-lines AS (
-    SELECT
-        filename, interchange_index, group_index, transaction_index, transaction_control,
-        loop_index,
-        any_value(x12.elem(elements, 1)) FILTER (WHERE tag = 'PO1') AS line_id,
-        any_value(x12.pair_any(elements, 6, ['UP', 'VP', 'VN'])) FILTER (WHERE tag = 'PO1') AS sku,
-        any_value(x12.num(elements[2])) FILTER (WHERE tag = 'PO1') AS qty_ordered,
-        count(*) FILTER (WHERE tag = 'ACK') AS ack_count,
-        sum(x12.num(elements[2])) FILTER (WHERE tag = 'ACK') AS reported_ack_qty,
-        list(struct_pack(status := x12.elem(elements, 1),
-                         quantity := x12.num(elements[2]),
-                         uom := x12.elem(elements, 3),
-                         date_qualifier := x12.elem(elements, 4),
-                         ack_date := x12.dt(elements[5]))
-             ORDER BY segment_index) FILTER (WHERE tag = 'ACK') AS acknowledgements
-    FROM x12.loops((SELECT * FROM x12_855), 'PO1')
-    WHERE transaction_type = '855'
-    GROUP BY filename, interchange_index, group_index, transaction_index, transaction_control, loop_index
-)
-SELECT l.*, h.po_number
-FROM lines l
-JOIN headers h USING (filename, interchange_index, group_index, transaction_index)
-ORDER BY filename, interchange_index, group_index, transaction_index, loop_index;
-
--- 856 ASN hierarchy (HL01 node ID, HL02 parent ID, HL03 level: S/O/P/I, plus hl_path and level_path).
-SELECT
-    filename, interchange_index, group_index, transaction_index,
-    hl_id, parent_hl_id, level_code, depth, hl_path, level_path,
-    any_value(elements[1])                 FILTER (WHERE tag = 'PRF') AS po_number,
-    any_value(elements[2])                 FILTER (WHERE tag = 'MAN' AND elements[1] = 'GM') AS sscc_18,
-    any_value(x12_pair(elements, 2, 'UP')) FILTER (WHERE tag = 'LIN') AS upc,
-    any_value(x12.num(elements[2]))        FILTER (WHERE tag = 'SN1') AS qty_shipped
-FROM x12.hl_tree((SELECT * FROM read_x12('samples/ship_notice_856.edi', empty_as_null = true)))
-WHERE transaction_type = '856'
-GROUP BY ALL;
-
--- Split composite elements or extract a 1-based sub-element with component_separator.
-SELECT
-    x12.comp(elements[1], component_separator)    AS sub_elements,
-    x12.comp(elements[1], component_separator, 2) AS procedure_code
-FROM read_x12('test/fixtures/claims_837_multi.edi')
-WHERE tag = 'SV1';
-
--- Audit envelope/encoding warnings in tolerant mode.
-SELECT filename, sender_id, transaction_type, segment_index, tag, warning
-FROM x12.warnings((SELECT * FROM read_x12('test/fixtures/warn_855_ge_control.edi', tolerant = true)));
-
--- Export an X12 file as newline-delimited JSON (.ndjson).
-COPY (SELECT * FROM read_x12('samples/orders.edi'))
-TO 'orders.ndjson' (FORMAT JSON);
-```
+- **855 acknowledgements** – [Total accepted and backordered quantities per order line](examples/ack_855.sql) or [keep every status, quantity and date for split acknowledgements](examples/split_ack_855.sql).
+- **810 invoices** – [Reconcile line items and charges against the invoice total](examples/invoice_810.sql).
+- **856 ship notices** – [Trace items through the shipment, order and pack hierarchy](examples/ship_notice_856.sql).
+- **Other queries** – [Find parties and addresses](examples/parties.sql), [extract 837 procedure codes](examples/claims_837.sql) or [audit warnings](examples/warnings.sql).
+- **Exports** – [Write invoice lines to Parquet and raw segments to NDJSON](examples/exports.sql).
 
 ## Build
 
@@ -406,7 +203,10 @@ Apple M4 (10 cores, 16 GB), AppleClang 17.0.0 release build. Four 128 MB files (
 | `count(*)`, 4 files in parallel | 0.103 | 4993 | 228.2 |
 | `x12_parse` over `read_blob`, one file | 0.180 | 713 | 32.6 |
 
-`scripts/bench.sh 16 128` (128 × 16 MB, 2.05 GB, 94.0M segments): `count(*)` took
+`scripts/bench.sh 16 128
+
+# Compare with an installed community x12 extension
+scripts/bench.sh --vs-x12 128 4` (128 × 16 MB, 2.05 GB, 94.0M segments): `count(*)` took
 0.258 s, 7,951 MB/s (365.0M segments/s), about 5.6× the single-file rate.
 
 Apple M2 (8 cores, 16 GB), AppleClang 17.0.0 release build. Same files.
@@ -466,10 +266,13 @@ zero-copy parsing in `x12_parse` — even though `x12_parse` materializes full
 segment/element structs and validates envelopes while `x12_segment_count` only
 counts transaction segments (`read_x12` also counts the 4 envelope segments per
 file; filtering to transaction segments only took 0.140 s / 914 MB/s on one
-128 MB file). Community `x12` is a better fit when you need UN-EDIFACT support
-or header-only delimiter sniffing on an existing `VARCHAR` column
-(`x12_delimiters` across the 10,000 in-memory docs took 0.003 s, as it only
-inspects the ISA prefix).
+128 MB file).
+
+The large speedup for first-transaction lookup comes from stopping early.
+The file query above uses `LIMIT 1`. In the [in-memory benchmarks](bench/),
+`x12_type` stops at the first `ST` and leaves the rest of the document unchecked.
+For a full envelope check, use `x12_validate`. Community `x12` has no equivalent
+validation function.
 
 ### Run it on your machine
 
@@ -482,6 +285,9 @@ scripts/bench.sh 64 3
 
 # Many-file run: 16 MB per file, 128 files
 scripts/bench.sh 16 128
+
+# Compare with an installed community x12 extension
+scripts/bench.sh --vs-x12 128 4
 ```
 
 Build the release extension first as shown above. The benchmark script

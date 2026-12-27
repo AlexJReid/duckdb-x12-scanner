@@ -1,0 +1,85 @@
+# name: test/sql/x12_inspection.test
+# description: Inspect X12 documents without materializing a segment list
+# group: [sql]
+
+require x12_scanner
+
+query TTTTTTTTI
+SELECT h.element_separator, h.segment_terminator, h.component_separator,
+       h.repetition_separator, h.version, h.sender_id, h.receiver_id,
+       x12_type(content), x12_count(content)
+FROM (SELECT content, x12_sniff(content) AS h FROM read_blob('test/fixtures/order_ack_855.edi'));
+----
+*	~	:	NULL	00401	APEX_SUPPLY	NORTHSTAR_RET	855	14
+
+query TTT
+SELECT x12_sniff(content).version, x12_sniff(content).repetition_separator, x12_type(content)
+FROM read_text('test/fixtures/claims_837_multi.edi');
+----
+00501	^	837
+
+# Prefix inspection stops before the truncated body.
+query TTT
+SELECT x12_sniff(left(content, 106)).version, x12_type(left(content, 106)),
+       x12_type(content)
+FROM read_text('test/fixtures/invalid_855_se_count.edi');
+----
+00401	NULL	855
+
+query TTTIII
+SELECT v.valid, v.code, v.segment, v.element, v.segment_index, v.byte_offset
+FROM (SELECT filename, x12_validate(content) AS v
+      FROM read_blob(['test/fixtures/invalid_855_se_count.edi', 'test/fixtures/order_ack_855.edi']))
+ORDER BY filename;
+----
+false	X12.ENVELOPE.SE_COUNT	SE	1	12	362
+true	NULL	NULL	NULL	NULL	NULL
+
+statement error
+SELECT x12_count(content) FROM read_blob('test/fixtures/invalid_855_se_count.edi');
+----
+x12_count: X12.ENVELOPE.SE_COUNT at segment 12 (SE01), byte 362
+
+query TTI
+SELECT x12_type(content), x12_validate(content).valid, x12_count(content || content)
+FROM read_text('test/fixtures/ack_ta1.edi');
+----
+NULL	true	6
+
+query TTTI
+SELECT x12_sniff('bad'), x12_type('bad'), x12_validate('bad').code, x12_count('');
+----
+NULL	NULL	X12.ENVELOPE.ISA_FIXED_WIDTH	0
+
+query TTTT
+SELECT x12_sniff(NULL), x12_type(NULL), x12_validate(NULL), x12_count(NULL);
+----
+NULL	NULL	NULL	NULL
+
+query T
+SELECT x12_validate('  ').code;
+----
+X12.ENVELOPE.ISA_REQUIRED
+
+# Mixed rows and multiple chunks exercise struct validity and NULL propagation.
+query III
+WITH docs AS (
+    SELECT CASE i % 3 WHEN 0 THEN content WHEN 1 THEN 'bad' END AS doc
+    FROM read_text('test/fixtures/order_ack_855.edi'), range(6000) t(i)
+)
+SELECT count(x12_sniff(doc).version), count(x12_type(doc)), count(x12_validate(doc).valid)
+FROM docs;
+----
+2000	2000	4000
+
+# The opt-in schema must not duplicate the native inspection functions.
+statement ok
+PRAGMA x12_macros;
+
+query TI
+SELECT schema_name, count(DISTINCT function_name)
+FROM duckdb_functions()
+WHERE function_name IN ('x12_sniff', 'x12_type', 'x12_count', 'x12_validate')
+GROUP BY schema_name;
+----
+main	4

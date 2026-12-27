@@ -1,5 +1,5 @@
-// Generates synthetic X12 855 files, then times read_x12 and x12_parse queries through libduckdb.
-// Usage: x12_bench <x12_scanner.duckdb_extension> [megabytes per file, default 256] [files, default 4]
+// Generates synthetic X12 855 files, then times file scans and document queries through libduckdb.
+// Usage: x12_bench <x12_scanner.duckdb_extension> [megabytes per file, default 256] [files, default 4] [--vs-x12]
 #include "duckdb.h"
 
 #include <algorithm>
@@ -18,11 +18,15 @@ namespace {
 
 duckdb_connection con = nullptr;
 
-void run(const std::string &sql)
+void run(const std::string &sql, bool check = false)
 {
     duckdb_result result;
     if (duckdb_query(con, sql.c_str(), &result) == DuckDBError) {
         std::fprintf(stderr, "query failed: %s\n  %s\n", duckdb_result_error(&result), sql.c_str());
+        std::exit(1);
+    }
+    if (check && !duckdb_value_boolean(&result, 0, 0)) {
+        std::fprintf(stderr, "unexpected benchmark result: %s\n", sql.c_str());
         std::exit(1);
     }
     duckdb_destroy_result(&result);
@@ -70,19 +74,81 @@ std::uint64_t generate(const fs::path &path, std::uint64_t bytes)
     return segments;
 }
 
+// Both extensions read the same materialized VARCHAR column. Consume each result
+// and verify it against the generator before timing. Prefix queries do not scan
+// the full input, so report wall time rather than extrapolated MB/s.
+void inspect_documents(std::uint64_t segments, bool compare)
+{
+    struct Inspection {
+        const char *name;
+        std::string predicate;
+        const char *other;
+        std::string other_predicate;
+    };
+    // Each generated document has exactly one ISA/GS/GE/IEA envelope.
+    const std::vector<Inspection> cases = {
+        {"x12_sniff", "x12_sniff(content).element_separator = '*'", "x12_delimiters",
+         "x12_delimiters(content).element = '*'"},
+        {"x12_type", "x12_type(content) = '855'", "x12_transaction_type",
+         "x12_transaction_type(content) = '855'"},
+        {"x12_count", "x12_count(content) = " + std::to_string(segments), "x12_segment_count",
+         "x12_segment_count(content) = " + std::to_string(segments - 4)},
+        {"x12_validate", "x12_validate(content).valid", nullptr, ""},
+    };
+    const auto measure = [](const std::string &predicate) {
+        const auto sql = "SELECT bool_and((" + predicate + ") IS TRUE) FROM docs";
+        run(sql, true);
+        return best_of(3, sql) * 1000;
+    };
+    std::printf("| x12_scanner | ms |");
+    if (compare) {
+        std::printf(" community x12 | ms | speedup |");
+    }
+    std::printf("\n|---|---:|%s\n", compare ? "---|---:|---:|" : "");
+    for (const auto &c : cases) {
+        const double ms = measure(c.predicate);
+        std::printf("| %s | %.3f |", c.name, ms);
+        if (compare && c.other) {
+            const double other_ms = measure(c.other_predicate);
+            std::printf(" %s | %.3f | %.2fx |", c.other, other_ms, other_ms / ms);
+        } else if (compare) {
+            std::printf(" n/a | - | - |");
+        }
+        std::printf("\n");
+    }
+    run("DROP TABLE docs");
+}
+
 } // namespace
 
 int main(int argc, char **argv)
 {
-    if (argc < 2) {
-        std::fprintf(stderr, "usage: x12_bench <x12_scanner.duckdb_extension> [MB per file] [files]\n");
+    if (argc < 2 || argc > 5 || (argc == 5 && std::string(argv[4]) != "--vs-x12")) {
+        std::fprintf(stderr, "usage: x12_bench <x12_scanner.duckdb_extension> [MB per file] [files] [--vs-x12]\n");
         return 2;
     }
     const std::uint64_t megabytes = argc > 2 ? std::strtoull(argv[2], nullptr, 10) : 256;
     const int files = argc > 3 ? std::atoi(argv[3]) : 4;
-    if (files <= 0) {
-        std::fprintf(stderr, "files must be positive\n");
+    const bool compare = argc == 5;
+    if (files <= 0 || megabytes == 0) {
+        std::fprintf(stderr, "MB per file and files must be positive\n");
         return 2;
+    }
+
+    duckdb_config config;
+    duckdb_create_config(&config);
+    duckdb_set_config(config, "allow_unsigned_extensions", "true");
+    duckdb_database db;
+    if (duckdb_open_ext(nullptr, &db, config, nullptr) == DuckDBError) {
+        std::fprintf(stderr, "cannot open DuckDB\n");
+        return 1;
+    }
+    duckdb_destroy_config(&config);
+    duckdb_connect(db, &con);
+    run(std::string("LOAD '") + argv[1] + "'");
+
+    if (compare) {
+        run("LOAD x12");
     }
 
     const fs::path dir =
@@ -98,18 +164,6 @@ int main(int argc, char **argv)
         paths.push_back(path.string());
     }
     const double mb = static_cast<double>(fs::file_size(paths[0])) / 1e6;
-
-    duckdb_config config;
-    duckdb_create_config(&config);
-    duckdb_set_config(config, "allow_unsigned_extensions", "true");
-    duckdb_database db;
-    if (duckdb_open_ext(nullptr, &db, config, nullptr) == DuckDBError) {
-        std::fprintf(stderr, "cannot open DuckDB\n");
-        return 1;
-    }
-    duckdb_destroy_config(&config);
-    duckdb_connect(db, &con);
-    run(std::string("LOAD '") + argv[1] + "'");
 
     const std::string one = "read_x12('" + paths[0] + "')";
     std::string list = "read_x12([";
@@ -152,6 +206,20 @@ int main(int argc, char **argv)
         std::printf("| %s | %.3f | %.0f | %.1f |\n", c.name.c_str(), seconds, mb * c.scale / seconds,
                     static_cast<double>(segments) * c.scale / seconds / 1e6);
     }
+
+    std::printf("\nIn memory, one %.2f MB document (best of three)\n\n", mb);
+    run("CREATE TEMP TABLE docs AS SELECT content FROM read_text('" + paths[0] + "')");
+    inspect_documents(segments, compare);
+
+    const auto small = dir / "small.edi";
+    const auto small_segments = generate(small, 2200);
+    // Vary ISA13 and IEA02 together to keep the documents distinct and valid.
+    run("CREATE TEMP TABLE docs AS SELECT replace(content, '000004201', "
+        "lpad(i::VARCHAR, 9, '0')) AS content FROM read_text('" + small.string() +
+        "'), range(1, 10001) t(i)");
+    std::printf("\nIn memory, 10,000 documents of %llu bytes each (best of three)\n\n",
+                static_cast<unsigned long long>(fs::file_size(small)));
+    inspect_documents(small_segments, compare);
 
     duckdb_disconnect(&con);
     duckdb_close(&db);

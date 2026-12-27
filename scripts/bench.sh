@@ -1,6 +1,20 @@
 #!/bin/sh
-# Benchmark a release extension. Usage: scripts/bench.sh [MB per file] [files]
+# Benchmark a release extension. Usage: scripts/bench.sh [--vs-x12] [MB per file] [files]
 set -eu
+compare=
+if [ "${1:-}" = --vs-x12 ]; then
+    compare=--vs-x12
+    shift
+fi
+if [ "$#" -gt 2 ]; then
+    echo "usage: scripts/bench.sh [--vs-x12] [MB per file] [files]" >&2
+    exit 2
+fi
+for size in "$@"; do
+    case "$size" in
+        '' | *[!0-9]*) echo "expected numeric MB per file and file count" >&2; exit 2 ;;
+    esac
+done
 cd "$(dirname "$0")/.."
 run_quiet() {
     log=$(mktemp)
@@ -43,4 +57,4 @@ else
     cores=$(nproc)
 fi
 echo "$cpu, $cores cores, $(uname -sm), ${compiler}$build_type"
-build/check/release/x12_bench "$extension" "${1:-256}" "${2:-4}"
+build/check/release/x12_bench "$extension" "${1:-256}" "${2:-4}" ${compare:+"$compare"}

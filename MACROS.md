@@ -9,11 +9,37 @@ Both the scalar macros and table functions expand into native DuckDB query
 plans during binding, so column projection pushdown, filter pushdown, parallel
 execution, and out-of-core spilling apply automatically.
 
+## Document inspection
+
+Loading `x12_scanner` makes these native functions available alongside
+`read_x12`, `x12_parse` and `x12_pair`. Each accepts a single `VARCHAR` or `BLOB`
+and returns `NULL` for SQL `NULL`. They use the reader directly without building
+the list of segments returned by `x12_parse`.
+
+| Function | Result |
+| --- | --- |
+| `x12_sniff(content)` | First ISA header as a struct with `element_separator`, `segment_terminator`, `component_separator`, `repetition_separator`, `version` (ISA12), `sender_id` and `receiver_id`. The repetition separator is `NULL` for 4010. |
+| `x12_type(content)` | First ST01 as `VARCHAR`, or `NULL` when there is no ST, including TA1-only input. |
+| `x12_count(content)` | `BIGINT` count across all interchanges including envelopes. Empty input returns zero. A parser error aborts the query with its code and position. |
+| `x12_validate(content)` | Struct with `valid` and the first parser error's `code`, `segment`, `element`, `segment_index` and `byte_offset`. Error fields are `NULL` on success. Empty input fails with `X12.ENVELOPE.ISA_REQUIRED`. |
+
+`x12_sniff` and `x12_type` stop at the requested segment and return `NULL` if
+the reader fails before returning it. Later errors leave those results intact.
+Use `x12_validate` to check the entire envelope structure under the reader's
+strict rules and default 64 MiB limit. Segment and element indexes start at 1,
+byte offsets at 0. An error without a specific element has a `NULL` element.
+Trading-partner business rules are outside the scope of this check.
+
+```sql
+SELECT filename, result.code, result.segment_index, result.byte_offset
+FROM (SELECT filename, x12_validate(content) AS result
+      FROM read_blob('test/fixtures/*.edi'))
+WHERE NOT result.valid;
+```
+
 ## Opting in
 
-Helper registration is **opt-in**. Loading `x12_scanner` registers only
-`read_x12`, `x12_parse`, `x12_pair`, the `x12_scanner_macros` setting, and
-`PRAGMA x12_macros` by default.
+The SQL macros and table functions in the `x12` schema are opt-in.
 
 ### Enable in a SQL session
 

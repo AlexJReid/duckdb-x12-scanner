@@ -53,6 +53,7 @@ if(COMMAND build_loadable_extension)
         src/duckdb/columns.cpp
         src/duckdb/read_x12.cpp
         src/duckdb/scalars.cpp
+        src/duckdb/inspection.cpp
         src/duckdb/macros.cpp
         src/duckdb/tables.cpp
         "${X12_EMBEDDED_SQL_HEADER}"
