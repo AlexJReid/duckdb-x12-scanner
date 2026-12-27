@@ -74,9 +74,8 @@ LOAD './build/release/extension/x12_scanner/x12_scanner.duckdb_extension';
 `x12_scanner` works at the segment level across X12 transaction sets. Its
 low-level table function, `read_x12`, uses a single-pass 16-byte SIMD scanner
 (ARM64 NEON, x86-64 SSE2, scalar fallback) to stream segment rows in parallel
-across files with projection pushdown and strict envelope validation. In the
-128-file segment-count benchmark, it ran about 58 times faster than the community
-`x12` extension. See [vs. community `x12`](#vs-community-x12). The business context comes from the
+across files with projection pushdown and strict envelope validation.
+The business context comes from the
 SQL views and helper macros you write for each transaction set and trading
 partner. The [invoice views](examples/invoice_810.sql) show how to turn those rows
 into headers, line items, and charges.
@@ -275,6 +274,12 @@ The file query above uses `LIMIT 1`. In the [in-memory benchmarks](bench/),
 For a full envelope check, use `x12_validate`. Community `x12` has no equivalent
 validation function.
 
+With community `x12` installed, run the in-memory comparisons with
+
+```sh
+scripts/bench.sh --vs-x12 128
+```
+
 ### Run it on your machine
 
 ```sh
@@ -286,9 +291,6 @@ scripts/bench.sh 64 3
 
 # Many-file run: 16 MB per file, 128 files
 scripts/bench.sh 16 128
-
-# Compare with an installed community x12 extension (in-memory inspection only)
-scripts/bench.sh --vs-x12 128
 ```
 
 Build the release extension first as shown above. The benchmark script
