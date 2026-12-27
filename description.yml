@@ -1,6 +1,6 @@
 extension:
   name: x12_scanner
-  description: Stream X12 EDI files into SQL rows with envelope validation
+  description: Stream X12 EDI into SQL with SIMD-accelerated parsing and envelope validation
   version: 0.0.17
   language: C++
   build: cmake
@@ -35,7 +35,7 @@ docs:
       'IEA*1*000004201~'
     )) AS u(s);
   extended_description: |
-    `x12_scanner` lets you query ASC X12 EDI files straight from DuckDB. It returns one row per segment—including envelopes—so you can query elements directly with SQL, reconstruct loops, map them to typed columns, and export results to Parquet or NDJSON.
+    `x12_scanner` lets you query ASC X12 EDI files straight from DuckDB. The scanner reads 16 bytes at a time in a single pass using ARM64 NEON or x86-64 SSE2, with a scalar fallback. DuckDB processes files in parallel, skips unrequested columns through projection pushdown, and uses constant vectors for unchanged envelope fields. Each segment, including each envelope segment, becomes one row so you can query elements directly with SQL, reconstruct loops, map them to typed columns, and export results to Parquet or NDJSON.
 
     The segment reader works across X12 transaction sets, including purchase orders (850), invoices (810), purchase order acknowledgements (855), ship notices (856), claims (837), and remittances (835). Use SQL views to map the segments and loops relevant to your transaction set and trading partner.
 
@@ -53,25 +53,36 @@ docs:
     
     ### Query a purchase order acknowledgement
 
-    Run this from the project checkout. It extracts a vendor SKU and an acknowledged quantity from the sample 855. `x12_pair` finds the SKU by qualifier even when a trading partner changes the order of the pairs.
+    Run this from the project checkout. A PO1 can have more than one ACK.
+    The example preserves the status, quantity, unit, and qualified date of each ACK.
+    The ACK02 total assumes additive quantities in a common unit and can include backorders.
 
     ```sql
     WITH segments AS (
-        SELECT interchange_index, group_index, transaction_index, transaction_control, tag, elements,
+        SELECT filename, interchange_index, group_index, transaction_index,
+               transaction_control, segment_index, tag, elements,
                count_if(tag = 'PO1') OVER (
-                   PARTITION BY interchange_index, group_index, transaction_index
+                   PARTITION BY filename, interchange_index, group_index, transaction_index
                    ORDER BY segment_index
-               ) AS line_number
-        FROM read_x12('test/fixtures/order_ack_855.edi', empty_as_null = true)
+               ) AS loop_index
+        FROM read_x12('test/fixtures/split_ack_855.edi', empty_as_null = true)
         WHERE transaction_type = '855' AND tag IN ('PO1', 'ACK')
     )
-    SELECT transaction_control, line_number,
+    SELECT filename, interchange_index, group_index, transaction_index,
+           transaction_control, loop_index,
+           max(elements[1]) FILTER (WHERE tag = 'PO1') AS line_id,
            max(x12_pair(elements, 6, 'VP')) FILTER (WHERE tag = 'PO1') AS vendor_sku,
-           sum(TRY_CAST(elements[2] AS DECIMAL(18, 4))) FILTER (WHERE tag = 'ACK') AS acknowledged_quantity
+           sum(TRY_CAST(elements[2] AS DECIMAL(18, 4))) FILTER (WHERE tag = 'ACK') AS reported_ack_qty,
+           list(struct_pack(status := elements[1],
+                            quantity := TRY_CAST(elements[2] AS DECIMAL(18, 4)),
+                            uom := elements[3],
+                            date_qualifier := elements[4],
+                            ack_date := TRY_STRPTIME(elements[5], '%Y%m%d')::DATE)
+                ORDER BY segment_index) FILTER (WHERE tag = 'ACK') AS acknowledgements
     FROM segments
-    WHERE line_number > 0
-    GROUP BY interchange_index, group_index, transaction_index, transaction_control, line_number
-    ORDER BY transaction_control, line_number;
+    WHERE loop_index > 0
+    GROUP BY filename, interchange_index, group_index, transaction_index, transaction_control, loop_index
+    ORDER BY filename, interchange_index, group_index, transaction_index, loop_index;
     ```
 
     The [README](https://github.com/AlexJReid/duckdb-x12-scanner#example-views-and-queries) includes invoice header, line, and charge views, along with examples for exporting results to Parquet and newline-delimited JSON.

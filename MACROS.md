@@ -139,6 +139,11 @@ and filename when present. With a supplied key and the reader's non-null
 transaction and uses binary search to find the current loop. Segment indices
 may have gaps and the input may arrive out of order.
 
+Each loop retains all its child segments. For example, a single 855 PO1 line
+can have several ACKs. Use `any_value` for fields on the single PO1 segment.
+Keep each ACK's status, quantity, unit, date qualifier and date together in
+segment order. Only sum quantities when they are additive and share a unit.
+
 ```sql
 SELECT
     transaction_control,

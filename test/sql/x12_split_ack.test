@@ -1,0 +1,137 @@
+# name: test/sql/x12_split_ack.test
+# description: Preserve repeated ACKs, quantities, status/date association and transaction boundaries
+# group: [sql]
+
+require x12_scanner
+
+statement ok
+PRAGMA x12_macros;
+
+statement ok
+CREATE OR REPLACE TEMP VIEW split_raw AS
+SELECT * FROM read_x12('test/fixtures/split_ack_855.edi', empty_as_null = true);
+
+# Strict envelope validation (24 segments, 2 transactions, 4 PO1s, 7 ACKs).
+query IIIII
+SELECT count(*), count(DISTINCT transaction_index), count_if(tag = 'PO1'),
+       count_if(tag = 'ACK'), count_if(len(warnings) > 0)
+FROM split_raw;
+----
+24	2	4	7	0
+
+statement ok
+CREATE OR REPLACE TEMP VIEW split_looped AS
+SELECT * FROM x12.loops((SELECT * FROM split_raw ORDER BY segment_index DESC), 'PO1');
+
+# Exact segment membership and loop reset; CTT/SE and header/envelopes excluded.
+query IITT
+SELECT transaction_index, loop_index, tag, string_agg(segment_index::VARCHAR, ',' ORDER BY segment_index)
+FROM split_looped
+GROUP BY transaction_index, loop_index, tag
+ORDER BY transaction_index, loop_index, tag;
+----
+1	1	ACK	7,8,9
+1	1	PID	6
+1	1	PO1	5
+1	2	ACK	11,12
+1	2	PO1	10
+1	3	ACK	14
+1	3	PO1	13
+2	1	ACK	20
+2	1	PO1	19
+
+# The inline parser has no filename; its loop membership and complete data must match.
+query I
+WITH a AS (SELECT * EXCLUDE (filename) FROM split_looped),
+b AS (
+    SELECT * FROM x12.loops((
+        SELECT s.* FROM read_text('test/fixtures/split_ack_855.edi') f,
+        unnest(x12_parse(f.content, false, true)) AS u(s)
+    ), 'PO1')
+)
+SELECT (SELECT count(*) FROM (SELECT * FROM a EXCEPT ALL SELECT * FROM b))
+     + (SELECT count(*) FROM (SELECT * FROM b EXCEPT ALL SELECT * FROM a));
+----
+0
+
+# File identity is part of the loop key: the original file also has ST02=0001.
+query TII
+SELECT regexp_extract(filename, '[^/]+$'), count(DISTINCT loop_index), count_if(tag = 'ACK')
+FROM x12.loops((SELECT * FROM read_x12([
+    'test/fixtures/order_ack_855.edi', 'test/fixtures/split_ack_855.edi'
+])), 'PO1')
+WHERE transaction_control = '0001'
+GROUP BY filename
+ORDER BY filename;
+----
+order_ack_855.edi	3	3
+split_ack_855.edi	3	6
+
+# One row per PO1, preserving ACK tuples in original segment order.
+statement ok
+CREATE OR REPLACE TEMP VIEW split_lines AS
+SELECT filename, interchange_index, group_index, transaction_index, transaction_control, loop_index,
+       any_value(x12.elem(elements, 1)) FILTER (WHERE tag = 'PO1') AS line_id,
+       any_value(x12.pair_any(elements, 6, ['UP', 'VP', 'VN'])) FILTER (WHERE tag = 'PO1') AS sku,
+       any_value(x12.num(elements[2])) FILTER (WHERE tag = 'PO1') AS qty_ordered,
+       count(*) FILTER (WHERE tag = 'ACK') AS ack_count,
+       sum(x12.num(elements[2])) FILTER (WHERE tag = 'ACK') AS reported_ack_qty,
+       sum(x12.num(elements[2])) FILTER (WHERE tag = 'ACK' AND elements[1] = 'IA') AS accepted_qty,
+       sum(x12.num(elements[2])) FILTER (WHERE tag = 'ACK' AND elements[1] = 'IB') AS backordered_qty,
+       list(struct_pack(status := x12.elem(elements, 1),
+                        quantity := x12.num(elements[2]),
+                        uom := x12.elem(elements, 3),
+                        date_qualifier := x12.elem(elements, 4),
+                        ack_date := x12.dt(elements[5]))
+            ORDER BY segment_index) FILTER (WHERE tag = 'ACK') AS acknowledgements
+FROM split_looped
+WHERE transaction_type = '855'
+GROUP BY filename, interchange_index, group_index, transaction_index, transaction_control, loop_index;
+
+query TTITTTTTT
+SELECT transaction_control, line_id, ack_count, sku, qty_ordered::VARCHAR,
+       reported_ack_qty::VARCHAR, accepted_qty::VARCHAR, backordered_qty::VARCHAR,
+       loop_index::VARCHAR
+FROM split_lines
+ORDER BY transaction_index, loop_index;
+----
+0001	10	3	SKU-DRILL	12.0000	12.0000	8.0000	4.0000	1
+0001	20	2	SKU-BITSET	6.0000	6.0000	6.0000	NULL	2
+0001	30	1	SKU-LAMP	4.0000	0.0000	NULL	NULL	3
+0002	10	1	SKU-GLOVES	2.0000	2.0000	2.0000	NULL	1
+
+# Preserve repeated equal quantities, status/date association, missing dates, and non-ship qualifiers.
+query TTTTTTT
+SELECT transaction_control, line_id, a.status, a.quantity::VARCHAR, a.uom,
+       a.date_qualifier, a.ack_date::VARCHAR
+FROM split_lines, unnest(acknowledgements) WITH ORDINALITY AS u(a, n)
+ORDER BY transaction_index, loop_index, n;
+----
+0001	10	IA	8.0000	EA	NULL	NULL
+0001	10	IB	2.0000	EA	068	2027-01-05
+0001	10	IB	2.0000	EA	068	2027-01-12
+0001	20	IA	3.0000	EA	068	2026-12-29
+0001	20	IA	3.0000	EA	068	2027-01-04
+0001	30	IR	0.0000	EA	NULL	NULL
+0002	10	IA	2.0000	EA	067	2026-12-30
+
+# ACK05 is not always a ship date (067 is scheduled delivery).
+query TTI
+SELECT a.date_qualifier, a.ack_date::VARCHAR,
+       (CASE WHEN a.date_qualifier = '068' THEN a.ack_date END) IS NULL
+FROM split_lines, unnest(acknowledgements) AS u(a)
+WHERE transaction_control = '0002';
+----
+067	2026-12-30	true
+
+# On an equal split, ANY_VALUE returns just one of the two quantities.
+query TT
+SELECT (any_value(x12.num(elements[2])) FILTER (WHERE tag = 'ACK'))::VARCHAR,
+       (sum(x12.num(elements[2])) FILTER (WHERE tag = 'ACK'))::VARCHAR
+FROM split_looped
+WHERE transaction_index = 1 AND loop_index = 2;
+----
+3.0000	6.0000
+
+statement ok
+SET x12_scanner_macros = false;
