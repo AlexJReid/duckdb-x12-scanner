@@ -92,6 +92,10 @@ services, payments, and adjustments, and can write 835 files.
 
 ## Usage
 
+The [SQL reference](MACROS.md#native-functions) covers all native functions,
+including qualifier lookups (`x12_pair`, `x12_pair_any`, `x12_pairs`) and
+`x12_loop_ordinal`, plus the optional `x12` schema.
+
 For a `VARCHAR` or `BLOB` column, [inspect documents](MACROS.md#document-inspection)
 with `x12_sniff` (ISA header), `x12_type` (first transaction), `x12_count` (all
 segments) or `x12_validate` (first envelope error). These functions are available
@@ -203,10 +207,7 @@ Apple M4 (10 cores, 16 GB), AppleClang 17.0.0 release build. Four 128 MB files (
 | `count(*)`, 4 files in parallel | 0.103 | 4993 | 228.2 |
 | `x12_parse` over `read_blob`, one file | 0.180 | 713 | 32.6 |
 
-`scripts/bench.sh 16 128
-
-# Compare with an installed community x12 extension
-scripts/bench.sh --vs-x12 128 4` (128 × 16 MB, 2.05 GB, 94.0M segments): `count(*)` took
+`scripts/bench.sh 16 128` (128 × 16 MB, 2.05 GB, 94.0M segments): `count(*)` took
 0.258 s, 7,951 MB/s (365.0M segments/s), about 5.6× the single-file rate.
 
 Apple M2 (8 cores, 16 GB), AppleClang 17.0.0 release build. Same files.
@@ -286,8 +287,8 @@ scripts/bench.sh 64 3
 # Many-file run: 16 MB per file, 128 files
 scripts/bench.sh 16 128
 
-# Compare with an installed community x12 extension
-scripts/bench.sh --vs-x12 128 4
+# Compare with an installed community x12 extension (in-memory inspection only)
+scripts/bench.sh --vs-x12 128
 ```
 
 Build the release extension first as shown above. The benchmark script

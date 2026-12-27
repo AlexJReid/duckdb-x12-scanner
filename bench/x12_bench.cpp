@@ -106,13 +106,14 @@ void inspect_documents(std::uint64_t segments, bool compare)
     }
     std::printf("\n|---|---:|%s\n", compare ? "---|---:|---:|" : "");
     for (const auto &c : cases) {
+        if (compare && !c.other) {
+            continue;
+        }
         const double ms = measure(c.predicate);
         std::printf("| %s | %.3f |", c.name, ms);
-        if (compare && c.other) {
+        if (compare) {
             const double other_ms = measure(c.other_predicate);
             std::printf(" %s | %.3f | %.2fx |", c.other, other_ms, other_ms / ms);
-        } else if (compare) {
-            std::printf(" n/a | - | - |");
         }
         std::printf("\n");
     }
@@ -158,53 +159,55 @@ int main(int argc, char **argv)
     fs::create_directories(dir);
     std::vector<std::string> paths;
     std::uint64_t segments = 0;
-    for (int i = 0; i < files; i++) {
+    for (int i = 0; i < (compare ? 1 : files); i++) {
         const fs::path path = dir / ("bench_" + std::to_string(i) + ".edi");
         segments = generate(path, megabytes * 1000 * 1000);
         paths.push_back(path.string());
     }
     const double mb = static_cast<double>(fs::file_size(paths[0])) / 1e6;
 
-    const std::string one = "read_x12('" + paths[0] + "')";
-    std::string list = "read_x12([";
-    for (std::size_t i = 0; i < paths.size(); i++) {
-        list += (i ? ", '" : "'") + paths[i] + "'";
-    }
-    list += "])";
+    if (!compare) {
+        const std::string one = "read_x12('" + paths[0] + "')";
+        std::string list = "read_x12([";
+        for (std::size_t i = 0; i < paths.size(); i++) {
+            list += (i ? ", '" : "'") + paths[i] + "'";
+        }
+        list += "])";
 
-    struct Case {
-        std::string name;
-        std::string sql;
-        double scale; // Files read.
-    };
-    const std::vector<Case> cases = {
-        {"count(*), one file", "SELECT count(*) FROM " + one, 1},
-        {"tag + elements, one file",
-         "SELECT tag, count(*), sum(len(elements)) FROM " + one + " GROUP BY ALL", 1},
-        {"wide, one file",
-         "SELECT max(filename), max(sender_id), max(interchange_control), max(group_control), "
-         "max(transaction_control), max(transaction_index), sum(len(elements)), "
-         "max(component_separator) FROM " +
-             one,
-         1},
-        {"PO1 line items, one file",
-         "SELECT transaction_control, elements[7] AS sku, elements[2]::INT AS qty FROM " + one +
-             " WHERE tag = 'PO1' ORDER BY ALL LIMIT 1",
-         1},
-        {"count(*), " + std::to_string(files) + " files in parallel",
-         "SELECT count(*) FROM " + list, static_cast<double>(files)},
-        {"x12_parse over read_blob, one file",
-         "SELECT sum(len(x12_parse(content))) FROM read_blob('" + paths[0] + "')", 1},
-    };
+        struct Case {
+            std::string name;
+            std::string sql;
+            double scale; // Files read.
+        };
+        const std::vector<Case> cases = {
+            {"count(*), one file", "SELECT count(*) FROM " + one, 1},
+            {"tag + elements, one file",
+             "SELECT tag, count(*), sum(len(elements)) FROM " + one + " GROUP BY ALL", 1},
+            {"wide, one file",
+             "SELECT max(filename), max(sender_id), max(interchange_control), max(group_control), "
+             "max(transaction_control), max(transaction_index), sum(len(elements)), "
+             "max(component_separator) FROM " +
+                 one,
+             1},
+            {"PO1 line items, one file",
+             "SELECT transaction_control, elements[7] AS sku, elements[2]::INT AS qty FROM " + one +
+                 " WHERE tag = 'PO1' ORDER BY ALL LIMIT 1",
+             1},
+            {"count(*), " + std::to_string(files) + " files in parallel",
+             "SELECT count(*) FROM " + list, static_cast<double>(files)},
+            {"x12_parse over read_blob, one file",
+             "SELECT sum(len(x12_parse(content))) FROM read_blob('" + paths[0] + "')", 1},
+        };
 
-    std::printf("%llu MB x %d files, %llu segments per file, %s\n\n",
-                static_cast<unsigned long long>(megabytes), files,
-                static_cast<unsigned long long>(segments), duckdb_library_version());
-    std::printf("| query | seconds | MB/s | M segments/s |\n|---|---:|---:|---:|\n");
-    for (const Case &c : cases) {
-        const double seconds = best_of(3, c.sql);
-        std::printf("| %s | %.3f | %.0f | %.1f |\n", c.name.c_str(), seconds, mb * c.scale / seconds,
-                    static_cast<double>(segments) * c.scale / seconds / 1e6);
+        std::printf("%llu MB x %d files, %llu segments per file, %s\n\n",
+                    static_cast<unsigned long long>(megabytes), files,
+                    static_cast<unsigned long long>(segments), duckdb_library_version());
+        std::printf("| query | seconds | MB/s | M segments/s |\n|---|---:|---:|---:|\n");
+        for (const Case &c : cases) {
+            const double seconds = best_of(3, c.sql);
+            std::printf("| %s | %.3f | %.0f | %.1f |\n", c.name.c_str(), seconds, mb * c.scale / seconds,
+                        static_cast<double>(segments) * c.scale / seconds / 1e6);
+        }
     }
 
     std::printf("\nIn memory, one %.2f MB document (best of three)\n\n", mb);

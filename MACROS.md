@@ -9,10 +9,38 @@ Both the scalar macros and table functions expand into native DuckDB query
 plans during binding, so column projection pushdown, filter pushdown, parallel
 execution, and out-of-core spilling apply automatically.
 
+## Native functions
+
+These functions and the [document inspection functions](#document-inspection)
+are available immediately after `LOAD x12_scanner;`.
+
+| Function | Result |
+| --- | --- |
+| `read_x12(path, tolerant = false, empty_as_null = false, max_transaction_bytes = 67108864)` | Streams one row per segment, including envelopes. Accepts a path, glob or list of either. The byte limit applies to each transaction or segment. |
+| `x12_parse(content [, tolerant [, empty_as_null]])` | Returns a list of segment structs for a `VARCHAR` or `BLOB`. Both positional flags default to false. The byte limit is fixed at 64 MiB. |
+| `x12_pair(elements, start_idx, qualifier)` | Returns the first matching value as `VARCHAR`, preserving empty strings and `NULL`. A missing qualifier returns `NULL`. |
+| `x12_pair_any(elements, start_idx, qualifiers)` | Tries qualifiers in list order. For each qualifier, checks only its first occurrence. Returns the first non-empty value as `VARCHAR`, or `NULL` if none qualifies. |
+| `x12_pairs(elements, start_idx)` | Returns a `MAP(VARCHAR, VARCHAR)`. Skips empty or null keys, keeps the first occurrence of each key and maps empty values to `NULL`. |
+| `x12_loop_ordinal(starts, segment_index)` | Returns a `BIGINT` count of loop starts at or before the segment, including ties. Supply sorted ascending `UBIGINT[]` starts and a `UBIGINT` index. Returns zero before the first start. |
+
+For both readers, `tolerant` turns recoverable envelope errors into warnings
+and `empty_as_null` converts empty elements to SQL `NULL`. See the
+[reader examples](README.md#usage) for file and column queries.
+
+The three pair functions read alternating qualifiers and values from a
+`VARCHAR[]` starting at the 1-based `start_idx`. They ignore a trailing
+qualifier without a value. A start below 1 returns `NULL`.
+
+```sql
+SELECT x12_pair(['BP', '123', 'VP', '456'], 1, 'VP') AS vendor_id, -- 456
+       x12_pair_any(['BP', '123', 'VP', '456'], 1, ['VP', 'BP']) AS preferred_id, -- 456
+       x12_pairs(['BP', '123', 'VP', '456'], 1) AS ids,
+       x12_loop_ordinal([3, 7, 7]::UBIGINT[], 7::UBIGINT) AS ordinal; -- 3
+```
+
 ## Document inspection
 
-Loading `x12_scanner` makes these native functions available alongside
-`read_x12`, `x12_parse` and `x12_pair`. Each accepts a single `VARCHAR` or `BLOB`
+Each inspection function accepts a single `VARCHAR` or `BLOB`
 and returns `NULL` for SQL `NULL`. They use the reader directly without building
 the list of segments returned by `x12_parse`.
 
@@ -92,8 +120,8 @@ duckdb -cmd "LOAD x12_scanner; PRAGMA x12_macros;"
 | `x12.comp(elem, sep := ':')` | `VARCHAR[]` | Split a composite element on `component_separator` (`'HC:99213'` $\rightarrow$ `['HC', '99213']`). |
 | `x12.comp(elem, sep, idx)` | `VARCHAR` | Extract the 1-based sub-element from a composite element, returning `NULL` for empty sub-elements (`'HC:99213::25'`, `':'`, `3` $\rightarrow$ `NULL`). |
 | `x12.rep(elem, rep_sep := '^')` | `VARCHAR[]` | Split a 5010 repeated element on `repetition_separator`. Safely returns `[elem]` when `rep_sep` is `NULL` (4010 interchanges). |
-| `x12.pair_any(elements, start_idx, qualifiers)` | `VARCHAR` | Return the first non-empty value matching any qualifier in `qualifiers` (in priority order) starting at 1-based `start_idx`. |
-| `x12.pairs(elements, start_idx := 1)` | `MAP(VARCHAR, VARCHAR)` | Collect all non-empty alternating `(qualifier, value)` pairs starting at `start_idx` into a map (first-match-wins on duplicate qualifiers). |
+| `x12.pair_any(elements, start_idx, qualifiers)` | `VARCHAR` | Calls `x12_pair_any` with the same arguments and qualifier priority. |
+| `x12.pairs(elements, start_idx := 1)` | `MAP(VARCHAR, VARCHAR)` | Calls `x12_pairs` with a default start of 1. Empty values become `NULL` and the first occurrence of each qualifier wins. |
 | `x12.tx_key([filename,] interchange_index, group_index, transaction_index)` | `STRUCT` | Pack transaction envelope coordinates (3-arg or 4-arg) into a struct key. |
 
 ### Scalar examples
