@@ -25,15 +25,15 @@ As you can see, it's not going to win any prizes for beauty. It is much more pal
 
 ## Use cases
 
-- **Query EDI in place.** Read from X12 on your Data Lake (including any storage extensions you have loaded, i.e. s3://, az://). Pull SKUs and quantities from purchase orders, check which lines were backordered in an 855 acknowledgement, or inspect envelope warnings by trading partner.
-- **Reconcile transactions.** Group segments into invoice headers, line items, and charges, then compare the calculated total with the total reported in `TDS`.
+- **Query EDI in place.** Read X12 from local files or loaded storage extensions (`s3://`, `az://`). Pull SKUs and quantities from purchase orders, check backordered lines in an 855 acknowledgement, or inspect envelope warnings by trading partner.
+- **Reconcile transactions.** Group segments into invoice headers, line items, and charges, then compare the calculated total with `TDS`.
 - **Build Parquet or JSON datasets.** Map elements to typed columns and export invoice lines to Parquet, or write every segment to newline-delimited JSON.
 
 See the [SQL examples](#example-views-and-queries).
 
 ## Getting started
 
-Run the query examples from the root of this checkout so the relative file paths resolve.
+Run the examples from the repo root so relative paths resolve.
 
 Install the extension from DuckDB's community repository:
 
@@ -71,14 +71,12 @@ LOAD './build/release/extension/x12_scanner/x12_scanner.duckdb_extension';
 
 ## Which extension should I use?
 
-`x12_scanner` works at the segment level across X12 transaction sets. Its
-low-level table function, `read_x12`, uses a single-pass 16-byte SIMD scanner
-(ARM64 NEON, x86-64 SSE2, scalar fallback) to stream segment rows in parallel
-across files with projection pushdown and strict envelope validation.
-The business context comes from the
-SQL views and helper macros you write for each transaction set and trading
-partner. The [invoice views](examples/invoice_810.sql) show how to turn those rows
-into headers, line items, and charges.
+`x12_scanner` operates at the segment level across X12 transaction sets.
+`read_x12` streams segment rows in parallel across files using a single-pass
+16-byte SIMD scanner (ARM64 NEON, x86-64 SSE2, scalar fallback) with
+projection pushdown and strict envelope validation. Transaction-specific meaning
+comes from your SQL views and helper macros, as shown in the
+[invoice views](examples/invoice_810.sql).
 
 The community `x12` extension handles lookups such as the first transaction
 type, delimiters, segment count, or elements from a particular segment in a
@@ -120,34 +118,29 @@ Every row carries its envelope (interchange, group and transaction indexes, cont
 
 Envelopes are checked strictly: counts, control numbers, nesting. `tolerant = true` lets mismatched trailers through as `warnings` instead, and `empty_as_null = true` maps empty elements (`**`) to `NULL` instead of `''`. Text that isn't UTF-8 is read as Windows-1252 and flagged. Errors give a code and a position, never the data.
 
-The default size limit is 64 MiB per transaction or segment. Set the named
-`max_transaction_bytes` option on `read_x12` to change it. `x12_parse` accepts
-`VARCHAR` or `BLOB` and uses the default limit, with `tolerant` and
-`empty_as_null` as its second and third positional arguments.
+The default limit is 64 MiB per transaction or segment. Override it on
+`read_x12` with `max_transaction_bytes`. `x12_parse` accepts `VARCHAR` or
+`BLOB`, uses the default limit, and takes `tolerant` and `empty_as_null` as
+positional arguments.
 
-`x12_scanner` also ships an opt-in library of SQL helpers in the `x12` schema:
-scalar macros for X12 dates, times, implied decimals, composites, and qualifier
-pairs, plus table functions taking subqueries for loop and `HL` reconstruction,
-transaction summaries, warnings, and universal segments (`N1`, `NM1`, `REF`,
-`DTM`/`DTP`). DuckDB can push column projections down to `read_x12` where the
-query allows it. Enable the helpers per session with
-`PRAGMA x12_macros;` (or on load with `x12_scanner_macros = true`);
-see [MACROS.md](MACROS.md) for the full reference.
+`x12_scanner` also ships opt-in helpers in the `x12` schema: scalar macros for
+dates, times, implied decimals, composites, and qualifier pairs, plus table
+functions for loops, `HL` trees, transactions, warnings, and common segments
+(`N1`, `NM1`, `REF`, `DTM`/`DTP`). Enable them with `PRAGMA x12_macros;` (or
+`SET x12_scanner_macros = true;`). See [MACROS.md](MACROS.md).
 
-For example, decoding an invoice total (`TDS01`) takes just
-`x12.nn(elements[1]) AS invoice_total`. Without the macro, each query would
-need to trim the value, check that it is an integer, and scale it by `0.01`
-using exact decimal arithmetic.
+For example, `x12.nn(elements[1]) AS invoice_total` decodes `TDS01` by trimming,
+checking for an integer, and scaling by `0.01` using exact decimal arithmetic.
 
 ## Example views and queries
 
 [Run these SQL scripts](examples/) from the repository root after loading the extension.
 
-- **855 acknowledgements** – [Total accepted and backordered quantities per order line](examples/ack_855.sql) or [keep every status, quantity and date for split acknowledgements](examples/split_ack_855.sql).
-- **810 invoices** – [Reconcile line items and charges against the invoice total](examples/invoice_810.sql).
-- **856 ship notices** – [Trace items through the shipment, order and pack hierarchy](examples/ship_notice_856.sql).
-- **Other queries** – [Find parties and addresses](examples/parties.sql), [extract 837 procedure codes](examples/claims_837.sql) or [audit warnings](examples/warnings.sql).
-- **Exports** – [Write invoice lines to Parquet and raw segments to NDJSON](examples/exports.sql).
+- **855 acknowledgements:** [Total accepted and backordered quantities per order line](examples/ack_855.sql) or [keep every status, quantity and date for split acknowledgements](examples/split_ack_855.sql).
+- **810 invoices:** [Reconcile line items and charges against the invoice total](examples/invoice_810.sql).
+- **856 ship notices:** [Trace items through the shipment, order and pack hierarchy](examples/ship_notice_856.sql).
+- **Other queries:** [Find parties and addresses](examples/parties.sql), [extract 837 procedure codes](examples/claims_837.sql) or [audit warnings](examples/warnings.sql).
+- **Exports:** [Write invoice lines to Parquet and raw segments to NDJSON](examples/exports.sql).
 
 ## Build
 
@@ -188,10 +181,8 @@ ctest --preset asan --timeout 60 -R '^core$'
 
 ## Benchmarks
 
-The scanner uses a single-pass 16-byte SIMD delimiter and validation loop (SSE2
-on x86-64, NEON on ARM64, with a scalar fallback elsewhere), emits constant
-vectors for unchanged envelope columns in `read_x12`, and parses in-memory
-inputs zero-copy in `x12_parse`.
+`read_x12` emits constant vectors for unchanged envelope columns, and
+`x12_parse` parses in-memory inputs zero-copy.
 
 Synthetic 855 files, DuckDB 2.0.1. Times are the fastest of three runs from warm OS page cache and exclude fixture generation.
 
@@ -262,17 +253,16 @@ community `x12` (`3390c59`), warm OS page cache, fastest of three runs.
 
 `x12_scanner` combines a 16-byte SIMD scanner (ARM64 NEON / x86-64 SSE2),
 streaming I/O with early stop on `LIMIT`, one-file-per-thread parallelism, and
-zero-copy parsing in `x12_parse` — even though `x12_parse` materializes full
-segment/element structs and validates envelopes while `x12_segment_count` only
+zero-copy parsing in `x12_parse`. Note that `x12_parse` materializes full
+segment/element structs and validates envelopes, while `x12_segment_count` only
 counts transaction segments (`read_x12` also counts the 4 envelope segments per
-file; filtering to transaction segments only took 0.140 s / 914 MB/s on one
+file; filtering to transaction segments took 0.140 s / 914 MB/s on one
 128 MB file).
 
-The large speedup for first-transaction lookup comes from stopping early.
-The file query above uses `LIMIT 1`. In the [in-memory benchmarks](bench/),
-`x12_type` stops at the first `ST` and leaves the rest of the document unchecked.
-For a full envelope check, use `x12_validate`. Community `x12` has no equivalent
-validation function.
+The first-transaction speedup comes from stopping early (`LIMIT 1` on files,
+or `x12_type` in the [in-memory benchmarks](bench/), which stops at the first
+`ST`). For a full envelope check, use `x12_validate`; community `x12` has no
+equivalent.
 
 With community `x12` installed, run the in-memory comparisons with
 

@@ -86,15 +86,13 @@ duckdb -cmd "LOAD x12_scanner; PRAGMA x12_macros;"
 
 ### Scoping and catalogue guarantees
 
-- Helpers register as temporary internal entries in the `system.x12` schema, so
-  they work on `-readonly` databases and leave `.duckdb` files untouched.
-- Enabling the helpers appends `system.x12` after `main` on `search_path`. Both
-  schema-qualified calls (`x12.dt(...)`, `FROM x12.parties((SELECT * FROM x12_raw))`) and
-  unqualified calls (`dt(...)`, `FROM parties((SELECT * FROM x12_raw))`) work, while user
-  tables, views, and macros in `main` or `temp` always take precedence.
-- Run `SET x12_scanner_macros = false;` to remove `system.x12` from the current
-  session's `search_path`.
-- Inspect all registered helpers and their descriptions with:
+- Helpers register as temporary internal entries in `system.x12`, so they work
+  on `-readonly` databases and leave `.duckdb` files untouched.
+- Enabling appends `system.x12` after `main` on `search_path`. Both qualified
+  (`x12.dt(...)`) and unqualified (`dt(...)`) calls work; objects in `main` or
+  `temp` take precedence.
+- `SET x12_scanner_macros = false;` removes `system.x12` from `search_path`.
+- Inspect registered helpers with:
 
   ```sql
   SELECT function_name, function_type, parameters, description
@@ -183,20 +181,17 @@ etc.). Preserves all columns of `rel` and appends a 1-based `loop_index` per
 transaction, excluding header segments before the first `start_tag` and
 summary/trailer segments from `stop_tags` onward.
 
-Set `include_start => true` to append `loop_start_index`, the original
-`segment_index` of the opening segment. If the input already has a non-null
-key unique to each transaction across all files, pass its column name with
-`transaction_key => '_tx_id'` to partition by that key alone. Reused keys
-will combine unrelated transactions. The default uses the envelope indices
-and filename when present. With a supplied key and the reader's non-null
-`UBIGINT` segment indices, the helper sorts the start indices within each
-transaction and uses binary search to find the current loop. Segment indices
-may have gaps and the input may arrive out of order.
+Set `include_start => true` to append `loop_start_index` (the opening segment's
+`segment_index`). Pass `transaction_key => '_tx_id'` when the input already
+has a non-null key unique to each transaction across all files; reused keys
+combine unrelated transactions. Otherwise, it partitions by envelope indices and
+`filename` (when present). With a supplied key and non-null `UBIGINT` segment
+indices, it sorts start indices per transaction and binary-searches for the
+current loop; gaps and out-of-order rows are allowed.
 
-Each loop retains all its child segments. For example, a single 855 PO1 line
-can have several ACKs. Use `any_value` for fields on the single PO1 segment.
-Keep each ACK's status, quantity, unit, date qualifier and date together in
-segment order. Only sum quantities when they are additive and share a unit.
+Each loop keeps all child segments (for example, multiple `ACK`s under one 855
+`PO1`). Use `any_value` for opening-segment fields, keep child fields together
+in segment order, and only sum additive quantities with the same unit.
 
 ```sql
 SELECT
@@ -213,12 +208,11 @@ ORDER BY loop_index;
 
 ### `x12.hl_tree(rel)`
 
-Unrolls universal X12 `HL` hierarchies (`HL01` ID, `HL02` parent ID, `HL03`
-level code, `HL04` child code — shared by 856 ASNs, 837 claims, 270/271
-eligibility, and 276/277 claim status). Preserves all columns of `rel` inside
-the `HL` region and appends `hl_loop`, `hl_id`, `parent_hl_id`, `level_code`,
-`child_code`, `depth`, `hl_path` (`VARCHAR[]`), and `level_path` (`VARCHAR[]`),
-with cycle and duplicate-ID protection.
+Unrolls X12 `HL` hierarchies (`HL01` ID, `HL02` parent ID, `HL03` level code,
+`HL04` child code; shared by 856, 837, 270/271, and 276/277). Preserves all
+columns of `rel` in the `HL` region and appends `hl_loop`, `hl_id`,
+`parent_hl_id`, `level_code`, `child_code`, `depth`, `hl_path` (`VARCHAR[]`),
+and `level_path` (`VARCHAR[]`), with cycle and duplicate-ID protection.
 
 ```sql
 SELECT segment_index, tag, hl_id, parent_hl_id, level_code, depth, hl_path, level_path
