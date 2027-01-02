@@ -102,7 +102,11 @@ as soon as you load the extension.
 -- A path, a list of paths, /dev/stdin, or s3:// and https:// with httpfs loaded.
 SELECT transaction_control, elements[7] AS sku, elements[2]::INT AS qty
 FROM read_x12('samples/orders.edi')
+-- or a remote file:
+-- FROM read_x12('https://raw.githubusercontent.com/AlexJReid/duckdb-x12-scanner/main/samples/orders.edi')
 WHERE tag = 'PO1';
+
+
 
 -- read_x12 also accepts globs directly, including in a list of paths.
 SELECT filename, tag, elements
